@@ -13,7 +13,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -210,6 +210,24 @@ describe("cli process end to end", () => {
     expect(readFileSync(join(sessions, files[0]!), "utf8")).toContain("journal me");
   }, 30_000);
 
+  it.skipIf(process.platform === "win32")("writes a one-shot journal through the benchmark adapter's symlink", async () => {
+    const logDir = join(dir, "logs");
+    mkdirSync(logDir);
+    const log = join(logDir, "session.jsonl");
+    const journalPath = join(dir, "row-journal.jsonl");
+    writeFileSync(log, "");
+    symlinkSync(log, journalPath);
+    server = new MockServer((turn) =>
+      turn === 1 ? toolCall("done", { summary: "bench reply" }) : toolCall("done", { summary: "bench reply", confirm: true }),
+    );
+    await server.start();
+    const result = await runCli(["benchmark task", "--journal", journalPath, "--endpoint", server.endpoint, "--no-hero"], dir);
+    expect(result.code, result.stderr).toBe(0);
+    expect(server.bodies).toHaveLength(2);
+    expect(loadResume(journalPath)).toMatchObject({ finished: true, task: "benchmark task" });
+    expect(parseJournal(readFileSync(log, "utf8")).corruption).toBeUndefined();
+  }, 30_000);
+
   it("rejects bad usage with exit 2 and one line", async () => {
     server = new MockServer(() => toolCall("done", { summary: "s" }));
     await server.start();
@@ -270,7 +288,7 @@ describe("cli process end to end", () => {
     const parsed = parseJournal(readFileSync(journalPath, "utf8"));
     expect(parsed.corruption).toBeUndefined();
     expect(parsed.truncatedTail).toBe(false);
-    expect(parsed.header).toMatchObject({ schemaVersion: 2, repository: { cwd: dir }, serving: { endpoint: server.endpoint } });
+    expect(parsed.header).toMatchObject({ schemaVersion: 2, repository: { cwd: realpathSync(dir) }, serving: { endpoint: server.endpoint } });
     expect(parsed.header?.prompt.systemHash).toBe(systemPromptHash(String(server.bodies[0]!.messages[0]!.content)));
     expect(parsed.records[0]).toMatchObject({ scopeId: "root", scopeKind: "root", record: { t: "scope_start", task: "record this answer" } });
     expect(parsed.records).toEqual(expect.arrayContaining([
@@ -310,6 +328,31 @@ describe("cli process end to end", () => {
     expect(results.map((result) => result.code).sort()).toEqual([0, 1]);
     expect(server.bodies).toHaveLength(1);
     expect(parseJournal(readFileSync(journalPath, "utf8")).corruption).toBeUndefined();
+  }, 30_000);
+
+  it("gives concurrent default print journals different paths at the same time", async () => {
+    const clock = join(dir, "clock.cjs");
+    // Keep timers real but give both CLI processes the same journal timestamp.
+    writeFileSync(clock, `
+globalThis.Date = class extends Date {
+  constructor(...args) {
+    super(...(args.length === 0 ? ["2026-01-01T00:00:00.000Z"] : args));
+  }
+};
+`);
+    const env = { NODE_OPTIONS: `--require="${clock.replace(/\\/g, "/")}"` };
+    server = new MockServer(() => "</think>PRINT_JOURNAL_OK");
+    await server.start();
+    const args = ["-p", "record one answer", "--endpoint", server.endpoint];
+    const results = await Promise.all([runCli(args, dir, env), runCli(args, dir, env)]);
+    for (const result of results) expect(result.code, result.stderr).toBe(0);
+    expect(server.bodies).toHaveLength(2);
+    const sessions = join(dir, ".motif", "sessions");
+    const files = readdirSync(sessions);
+    expect(files).toHaveLength(2);
+    const journals = files.map((file) => loadResume(join(sessions, file)));
+    for (const journal of journals) expect(journal).toMatchObject({ finished: true, task: "record one answer" });
+    expect(journals[0]!.header.runId).not.toBe(journals[1]!.header.runId);
   }, 30_000);
 
   it("records the tool result and turn-limit ending in print mode", async () => {
@@ -355,18 +398,23 @@ describe("cli process end to end", () => {
     expect(server.bodies).toHaveLength(0);
   }, 30_000);
 
-  it("surfaces a print journal write failure during the run", async () => {
+  it.each([
+    { change: "removed", replacementDirectory: false, errorCode: "ENOENT" },
+    { change: "replaced by a directory", replacementDirectory: true, errorCode: "EISDIR" },
+  ])("surfaces a print journal write failure when $change during the run", async ({ replacementDirectory, errorCode }) => {
     const journalPath = join(dir, "write-failure.jsonl");
     server = new MockServer(() => {
       rmSync(journalPath, { force: true });
-      mkdirSync(journalPath);
+      if (replacementDirectory) mkdirSync(journalPath);
       return "</think>Should not report success.";
     });
     await server.start();
     const result = await runCli(["-p", "record this", "--journal", journalPath, "--endpoint", server.endpoint], dir);
     expect(result.code, result.stderr).toBe(1);
     expect(result.stdout).toBe("");
-    expect(result.stderr).toContain("EISDIR");
+    expect(result.stderr).toContain(errorCode);
+    expect(result.stderr).toContain(journalPath);
+    expect(existsSync(journalPath)).toBe(replacementDirectory);
     expect(server.bodies).toHaveLength(1);
   }, 30_000);
 

@@ -31,7 +31,7 @@
  * record and not the agent's.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PROVIDERS, providerForEndpoint, resumeBlock, type LoopCheckpoint, type LoopEvent, type SessionEndReason } from "@motifcode/core";
 import type { ChannelId, Message } from "@motifcode/protocol";
@@ -140,6 +140,8 @@ export interface ScopeIdentity {
   agentName?: string;
 }
 
+const APPEND_EXISTING = constants.O_WRONLY | constants.O_APPEND;
+
 export class Journal {
   private headerWritten = false;
   private seq = 0;
@@ -147,21 +149,30 @@ export class Journal {
   constructor(
     readonly path: string,
     private readonly header: JournalHeaderV2,
+    private readonly options: { allowExisting?: boolean } = {},
   ) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   }
 
-  private write(line: JournalLine, flag: "a" | "wx" = "a"): void {
+  private write(line: JournalLine, flags = APPEND_EXISTING): void {
     // Synchronous, and one record per write call. An async write that has not
     // flushed when the process dies is exactly the record you needed, and a
     // record split across two writes is the corrupt line that loses the file.
-    appendFileSync(this.path, JSON.stringify(line) + "\n", { encoding: "utf8", mode: 0o600, flag });
+    const data = JSON.stringify(line) + "\n";
+    const file = openSync(this.path, flags, 0o600);
+    try {
+      writeFileSync(file, data, "utf8");
+    } finally {
+      closeSync(file);
+    }
   }
 
   private ensureHeader(): void {
     if (this.headerWritten) return;
-    // Each header starts a new sequence. Claim the path before writing any events.
-    this.write({ t: "header", header: this.header }, "wx");
+    // Only the header can create the file. Later records must never recreate
+    // a journal that disappeared during the run.
+    const flags = APPEND_EXISTING | constants.O_CREAT | (this.options.allowExisting ? 0 : constants.O_EXCL);
+    this.write({ t: "header", header: this.header }, flags);
     this.headerWritten = true;
   }
 

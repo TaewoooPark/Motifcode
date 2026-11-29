@@ -7,6 +7,7 @@
  * this file is the wiring and the argument parsing.
  */
 
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -1106,9 +1107,9 @@ async function main(): Promise<number> {
     sessionKey = key;
   }
 
-  const runId = new Date().toISOString().replace(/[:.]/g, "-");
-  const journalPath = flagStr(args.flags, "journal", "")
-    || join(cwd, CONFIG_DIR, "sessions", `${runId}.jsonl`);
+  const runId = new Date().toISOString().replace(/[:.]/g, "-") + "-" + randomUUID();
+  const explicitJournalPath = flagStr(args.flags, "journal", "");
+  const journalPath = explicitJournalPath || join(cwd, CONFIG_DIR, "sessions", `${runId}.jsonl`);
   const journal = new Journal(
     journalPath,
     newHeader({
@@ -1130,6 +1131,8 @@ async function main(): Promise<number> {
         maxRepairs: 2,
       },
     }),
+    // One-shot callers such as the benchmark adapter can prepare the output.
+    { allowExisting: !printOnly && explicitJournalPath !== "" },
   );
   const rootScope: ScopeIdentity = { scopeId: "root", scopeKind: "root" };
   journal.record(rootScope, {

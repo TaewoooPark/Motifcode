@@ -44,10 +44,11 @@ the task, so `motif -p -- "--help"` asks about `--help` instead of printing CLI
 help (plain `motif --help` still prints help).
 
 One-shot and print runs save their session records in `.motif/sessions/`.
-Use `--journal <path>` to choose a new output file, including with `-p`.
-If that path already exists, the command reports an error before sending a model
-request and preserves the existing file. Records include events, checkpoints and
-the run's ending. An interrupted run keeps its last checkpoint for
+Use `--journal <path>` to choose an output file. In print mode (`-p`), the
+path must be new. An existing path is preserved and the command exits before
+sending a model request. One-shot callers can also provide a prepared empty
+file or a symlink to it. Records include events, checkpoints and the run's
+ending. An interrupted run keeps its last checkpoint for
 `motif resume <file> -p`. Journal failures go to stderr and exit nonzero.
 
 Connect MCP servers and check them from the CLI:
