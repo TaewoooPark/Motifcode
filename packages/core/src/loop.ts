@@ -992,7 +992,7 @@ export async function runLoop(opts: LoopOptions): Promise<LoopResult> {
     }
 
     if (signal?.aborted) return finish("aborted");
-    const verdict = guard.observe(LoopGuard.signature(calls), combinedOutput);
+    const verdict = guard.observe(LoopGuard.signature(calls), combinedOutput, !anyFailure);
     if (verdict.tripped) {
       emit({ type: "loop_detected", signature: verdict.signature.slice(0, 120), repeats: verdict.repeats });
       return finish("loop_detected");
