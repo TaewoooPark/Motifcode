@@ -114,4 +114,20 @@ describe.skipIf(process.platform === "win32")("PersistentShell cancellation", ()
       executor.close();
     }
   });
+
+  it("keeps multi-byte characters whole across pipe reads", { timeout: 15_000 }, async () => {
+    const shell = new PersistentShell(dir);
+    try {
+      const lead = "a";
+      const syllables = 60_000;
+      const result = await shell.send(
+        `${JSON.stringify(process.execPath)} -e 'process.stdout.write("${lead}" + "가".repeat(${syllables}) + "\\n")'\n`,
+        3,
+      );
+      expect(result.output).not.toContain("\uFFFD");
+      expect(result.output).toContain(lead + "가".repeat(syllables));
+    } finally {
+      shell.close();
+    }
+  });
 });

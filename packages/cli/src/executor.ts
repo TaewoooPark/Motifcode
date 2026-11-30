@@ -19,6 +19,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { Executor, ToolResult, ToolInvocation } from "@motifcode/core";
 import { runHooks, runShell, wasBlocked, type HookConfig, type HookEvent } from "@motifcode/hooks";
 import type { SkillRegistry } from "@motifcode/skills";
@@ -178,9 +179,11 @@ export class PersistentShell {
     this.cursor = 0;
     this.exited = false;
     this.exitCode = undefined;
-    const capture = (c: Buffer) => {
+    // Per-stream decoders, so a multi-byte character split across two pipe
+    // chunks arrives whole instead of as two U+FFFD (see `runShell`).
+    const capture = (decoder: StringDecoder) => (c: Buffer) => {
       if (this.proc !== proc) return;
-      this.buffer += c.toString();
+      this.buffer += decoder.write(c);
       // Trim from the front, and move the cursor with it, so a long-running
       // session cannot grow without bound and cannot lose its place either.
       if (this.buffer.length > 400_000) {
@@ -189,8 +192,8 @@ export class PersistentShell {
         this.cursor = Math.max(0, this.cursor - drop);
       }
     };
-    proc.stdout?.on("data", capture);
-    proc.stderr?.on("data", capture);
+    proc.stdout?.on("data", capture(new StringDecoder("utf8")));
+    proc.stderr?.on("data", capture(new StringDecoder("utf8")));
     proc.stdin?.on("error", () => {
       if (this.proc === proc) this.close();
     });
