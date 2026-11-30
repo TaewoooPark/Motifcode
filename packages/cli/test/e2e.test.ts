@@ -13,7 +13,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -415,6 +415,23 @@ globalThis.Date = class extends Date {
     expect(result.stderr).toContain(errorCode);
     expect(result.stderr).toContain(journalPath);
     expect(existsSync(journalPath)).toBe(replacementDirectory);
+    expect(server.bodies).toHaveLength(1);
+  }, 30_000);
+
+  it.each(["replaced", "truncated"])("fails without appending to a print journal %s during the run", async (change) => {
+    const journalPath = join(dir, "changed.jsonl");
+    const contents = change === "replaced" ? "replacement\n" : "";
+    server = new MockServer(() => {
+      if (change === "replaced") renameSync(journalPath, join(dir, "original.jsonl"));
+      writeFileSync(journalPath, contents);
+      return "</think>Should not report success.";
+    });
+    await server.start();
+    const result = await runCli(["-p", "record this", "--journal", journalPath, "--endpoint", server.endpoint], dir);
+    expect(result).toMatchObject({ code: 1, stdout: "" });
+    expect(result.stderr).toContain("Journal changed during the run");
+    expect(result.stderr).toContain(journalPath);
+    expect(readFileSync(journalPath, "utf8")).toBe(contents);
     expect(server.bodies).toHaveLength(1);
   }, 30_000);
 

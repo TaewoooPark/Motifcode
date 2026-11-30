@@ -31,7 +31,7 @@
  * record and not the agent's.
  */
 
-import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PROVIDERS, providerForEndpoint, resumeBlock, type LoopCheckpoint, type LoopEvent, type SessionEndReason } from "@motifcode/core";
 import type { ChannelId, Message } from "@motifcode/protocol";
@@ -145,6 +145,7 @@ const APPEND_EXISTING = constants.O_WRONLY | constants.O_APPEND;
 export class Journal {
   private headerWritten = false;
   private seq = 0;
+  private expectedFile?: { dev: bigint; ino: bigint; size: bigint };
 
   constructor(
     readonly path: string,
@@ -158,10 +159,18 @@ export class Journal {
     // Synchronous, and one record per write call. An async write that has not
     // flushed when the process dies is exactly the record you needed, and a
     // record split across two writes is the corrupt line that loses the file.
-    const data = JSON.stringify(line) + "\n";
+    const data = Buffer.from(JSON.stringify(line) + "\n", "utf8");
     const file = openSync(this.path, flags, 0o600);
     try {
-      writeFileSync(file, data, "utf8");
+      // Validate the opened file so a rotated journal or a truncated
+      // transcript cannot acquire records that no longer follow its header.
+      const { dev, ino, size } = fstatSync(file, { bigint: true });
+      const expected = this.expectedFile;
+      if (expected && (dev !== expected.dev || ino !== expected.ino || size !== expected.size)) {
+        throw new Error(`Journal changed during the run: ${this.path}`);
+      }
+      writeFileSync(file, data);
+      this.expectedFile = { dev, ino, size: size + BigInt(data.length) };
     } finally {
       closeSync(file);
     }
