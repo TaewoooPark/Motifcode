@@ -132,6 +132,17 @@ export interface LoopOptions {
    * worth more in wall clock than in score.
    */
   noActionLimit?: number;
+  /**
+   * Reminders a repetition gets before the loop guard ends the session.
+   *
+   * One by default: the first trip puts a harness turn in front of the model
+   * that names the repeated call and its unchanged output, and only a repeat
+   * after that ends the run as `loop_detected`. Zero is the guard as it was
+   * before reminders, stopping on the first trip, for comparing against rows
+   * measured under that rule; a benchmark that changed the rule silently
+   * would be two experiments reported as one.
+   */
+  loopWarnings?: number;
   /** Retries for a server that died or rate-limited mid-session. */
   maxServerRetries?: number;
   /**
@@ -342,6 +353,7 @@ export async function runLoop(opts: LoopOptions): Promise<LoopResult> {
     maxTurns = 100,
     maxRepairs = 2,
     noActionLimit = 4,
+    loopWarnings = 1,
     maxServerRetries = 3,
     replyEnds = false,
     confirmDone = true,
@@ -993,9 +1005,26 @@ export async function runLoop(opts: LoopOptions): Promise<LoopResult> {
 
     if (signal?.aborted) return finish("aborted");
     const verdict = guard.observe(LoopGuard.signature(calls), combinedOutput);
-    if (verdict.tripped) {
+    const step = guard.escalate(verdict, loopWarnings);
+    if (step === "stop") {
       emit({ type: "loop_detected", signature: verdict.signature.slice(0, 120), repeats: verdict.repeats });
       return finish("loop_detected");
+    }
+    if (step === "warn") {
+      // The repetition goes back to the model before it costs the session. A
+      // `notice` rather than a new event type: the screen, the journal and
+      // the metrics already know what to do with one, and the session has not
+      // ended, so `loop_detected` would be reported as an ending that was not.
+      session.appendAll(codec.serializeHarnessTurn(loopReminder(calls, combinedOutput, verdict.repeats, guard.warnings >= loopWarnings)));
+      emit({
+        type: "notice",
+        level: "warn",
+        text:
+          (verdict.repeats > 1
+            ? `loop guard: ${verdict.signature.slice(0, 120)} repeated ${verdict.repeats}× with the same output`
+            : "loop guard: turns keep returning the same output") +
+          `; reminder ${guard.warnings}/${loopWarnings}`,
+      });
     }
 
     // The tool-failure repair turn.
@@ -1006,7 +1035,11 @@ export async function runLoop(opts: LoopOptions): Promise<LoopResult> {
     // attempt with an external test suite and shows the model the failing case
     // exactly once. Reporting one as the other would claim a result this loop
     // has not produced.
-    if (anyFailure && repairsThisTask < maxRepairs) {
+    //
+    // Not on a turn that just got a loop reminder: that already shows the
+    // output and says not to repeat the call, and two instructions in a row
+    // about the same failure read as two problems.
+    if (anyFailure && repairsThisTask < maxRepairs && step !== "warn") {
       repairsThisTask++;
       emit({ type: "repair", kind: "tool_failure", reason: "tool failure", attempt: repairsThisTask, max: maxRepairs });
       await lifecycle("OnRepair", "tool failure");
@@ -1127,6 +1160,61 @@ function repairPrompt(
     "",
     "Every turn must contain at least one action, and the task ends only by calling `done`.",
   );
+  return parts.join("\n");
+}
+
+/**
+ * What the model reads when the loop guard first trips.
+ *
+ * Concrete on purpose: the call it keeps making and the output that keeps
+ * coming back, because a generic "you are looping" gives a stuck model
+ * nothing it did not already have. Both are capped, since the output is
+ * already in the transcript once and the point is recognition, not a copy.
+ * The waiting case gets its own line because the `term` tool itself tells the
+ * model to send empty keystrokes to wait longer, so repeating that is the
+ * model following instructions, and it needs a way forward that is not the
+ * same call again. Only the last reminder says the session will end, because
+ * only then is that true.
+ */
+function loopReminder(
+  calls: readonly ToolInvocation[],
+  output: string,
+  repeats: number,
+  last: boolean,
+): string {
+  const shown = calls
+    .map((c) => {
+      const args = JSON.stringify(c.arguments);
+      return `  - ${c.name} ${args.length > 300 ? `${args.slice(0, 300)}…` : args}`;
+    })
+    .join("\n");
+  const tail = output.trim().split("\n").slice(-20).join("\n").slice(-1500);
+  const waiting = calls.length > 0 && calls.every((c) => c.name === "term" && c.arguments["keystrokes"] === "");
+  const parts = [
+    repeats > 1
+      ? `You have made the same call ${repeats} turns in a row, and it returned the same output each time:`
+      : "Your last several turns returned the same output each time. The latest call was:",
+    "",
+    shown,
+    "",
+    "The output that keeps coming back:",
+    "",
+    tail === "" ? "(empty)" : tail,
+    "",
+  ];
+  if (waiting) {
+    parts.push(
+      "Waiting again with empty keystrokes has not changed anything. If a command is still running,",
+      "check its progress another way (its output files, a status command) or interrupt it with C-c.",
+      "",
+    );
+  }
+  parts.push(
+    "Repeating it unchanged will not produce anything new. If the task is complete, call `done`.",
+    "Otherwise change approach: different arguments, a different tool, or a check of why the",
+    "result is not moving.",
+  );
+  if (last) parts.push("", "This is the last reminder: another turn that repeats this ends the session.");
   return parts.join("\n");
 }
 

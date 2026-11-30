@@ -125,6 +125,41 @@ describe("a resumed run asks the same next question", () => {
     expect(last.loopGuard.options.repeatLimit).toBe(3);
   });
 
+  it("keeps a loop reminder already sent across the interruption", async () => {
+    // A resumed run that forgot the reminder would remind again, and a model
+    // that ignored the first one would get a second chance it never earned.
+    const read = toolCallBody("read", { path: "a.ts" });
+    const checkpoints: LoopCheckpoint[] = [];
+    const events: LoopEvent[] = [];
+    await runLoop({
+      ...base,
+      transport: new ScriptedTransport([read, read, read]),
+      maxTurns: 3,
+      emit: (e) => events.push(e),
+      onCheckpoint: (c) => checkpoints.push(c),
+    });
+    const last = checkpoints[checkpoints.length - 1]!;
+    expect(events.filter((e) => e.type === "notice" && e.text.startsWith("loop guard:"))).toHaveLength(1);
+    expect(last.loopGuard.warnings).toBe(1);
+    expect(String(last.messages[last.messages.length - 1]!.content)).toContain("same output each time");
+
+    const r = await runLoop({ ...base, transport: new ScriptedTransport([read]), resume: last, maxTurns: 10 });
+    expect(r.reason).toBe("loop_detected");
+    expect(r.turns).toBe(4);
+
+    // A checkpoint written before reminders existed has no count, and reads
+    // as none sent: the same repeat draws the reminder instead of a stop.
+    const { warnings: _dropped, ...older } = last.loopGuard;
+    const legacy = { ...last, loopGuard: older };
+    const again = await runLoop({
+      ...base,
+      transport: new ScriptedTransport([read, doneBody("d"), doneBody("d", { confirm: true })]),
+      resume: legacy,
+      maxTurns: 10,
+    });
+    expect(again.reason).toBe("done");
+  });
+
   it("keeps call ids unique across the interruption", async () => {
     // A module-global counter restarted from 1 on resume and collided with ids
     // already in the transcript.

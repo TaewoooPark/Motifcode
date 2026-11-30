@@ -161,7 +161,18 @@ export interface LoopGuardSnapshot {
   repeats: number;
   lastOutput: string;
   stalls: number;
+  /**
+   * Reminders already sent for the current repetition.
+   *
+   * Optional because checkpoints written before reminders existed do not have
+   * it, and they cannot be mid-reminder either: the guard used to end the
+   * session the first time it tripped, so zero is the right reading.
+   */
+  warnings?: number;
 }
+
+/** What the loop does with a verdict: carry on, remind the model, or stop. */
+export type LoopStep = "continue" | "warn" | "stop";
 
 export class LoopGuard {
   private readonly repeatLimit: number;
@@ -170,6 +181,7 @@ export class LoopGuard {
   private repeats = 0;
   private lastOutput = "";
   private stalls = 0;
+  private sent = 0;
 
   constructor(opts: LoopGuardOptions = {}) {
     this.repeatLimit = opts.repeatLimit ?? 3;
@@ -202,11 +214,43 @@ export class LoopGuard {
     return { tripped, signature, repeats: this.repeats };
   }
 
+  /**
+   * Turn a verdict into what the loop should do, given `allowed` reminders.
+   *
+   * A trip used to end the session on the spot, and the model never learned it
+   * was repeating itself: the measured case is a model told by the `term` tool
+   * to send empty keystrokes to wait longer, doing exactly that while a build
+   * printed nothing, and losing the session at its fourth turn. One reminder
+   * that names the repetition costs a turn; ending the session costs every turn
+   * after it. So the first trips of a repetition remind, and a trip with no
+   * reminders left stops.
+   *
+   * The count belongs to one repetition. A verdict that is not tripped means
+   * the model broke the streak, and a later loop is a different one that has
+   * earned its own reminder. The counters themselves are left to `observe`, so
+   * a model that ignores the reminder trips again on its very next repeat.
+   */
+  escalate(verdict: LoopVerdict, allowed: number): LoopStep {
+    if (!verdict.tripped) {
+      this.sent = 0;
+      return "continue";
+    }
+    if (this.sent >= allowed) return "stop";
+    this.sent++;
+    return "warn";
+  }
+
+  /** Reminders sent for the current repetition. */
+  get warnings(): number {
+    return this.sent;
+  }
+
   reset(): void {
     this.lastSignature = "";
     this.repeats = 0;
     this.lastOutput = "";
     this.stalls = 0;
+    this.sent = 0;
   }
 
   capture(): LoopGuardSnapshot {
@@ -216,6 +260,7 @@ export class LoopGuard {
       repeats: this.repeats,
       lastOutput: this.lastOutput,
       stalls: this.stalls,
+      warnings: this.sent,
     };
   }
 
@@ -225,6 +270,7 @@ export class LoopGuard {
     g.repeats = snap.repeats;
     g.lastOutput = snap.lastOutput;
     g.stalls = snap.stalls;
+    g.sent = snap.warnings ?? 0;
     return g;
   }
 }
