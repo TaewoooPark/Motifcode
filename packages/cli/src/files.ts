@@ -15,6 +15,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import { stripMentionPunctuation, type ParsedMention } from "@motifcode/tui";
 
 export interface FileEntry {
   /** Relative to the working directory, with forward slashes. */
@@ -140,14 +141,15 @@ export interface Attachment {
  * is left as typed — the model reads `@user` as a word.
  */
 export function attachMention(
-  token: string,
+  mention: string | ParsedMention,
   opts: { cwd: string; renderSkill?: (name: string) => string | undefined },
 ): Attachment | null {
-  if (token.startsWith("skill:")) {
+  const { value: token, quoted } = typeof mention === "string" ? { value: mention, quoted: false } : mention;
+  if (!quoted && token.startsWith("skill:")) {
     const body = opts.renderSkill?.(token.slice("skill:".length));
     return body ? { mention: token, block: body } : null;
   }
-  const clean = token.replace(/[.,;:!?)]+$/, "");
+  const clean = quoted ? token : stripMentionPunctuation(token);
   const target = resolve(opts.cwd, clean);
   const rel = relative(opts.cwd, target);
   if (rel.startsWith("..") || !existsSync(target)) return null;
@@ -169,7 +171,7 @@ export function attachMention(
 /** The message with its mentions attached after it. The text itself is kept as typed. */
 export function expandMentions(
   text: string,
-  mentions: readonly string[],
+  mentions: readonly (string | ParsedMention)[],
   opts: { cwd: string; renderSkill?: (name: string) => string | undefined },
 ): { task: string; attached: string[] } {
   const attached: string[] = [];
