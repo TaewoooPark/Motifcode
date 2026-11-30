@@ -5,7 +5,7 @@ source "$(cd "$(dirname "$0")" && pwd)/common.sh"
 # The runner reads $JOURNAL inside the row directory, which it deletes after grading; the file itself lives in LOGDIR.
 : > "$LOGDIR/session.jsonl" && ln -sf "$LOGDIR/session.jsonl" "$JOURNAL"
 run_with_deadline node "$MOTIF_JS" "$PROMPT" --cwd "$CWD" --journal "$JOURNAL" --endpoint "$ENDPOINT" --model "$MODEL" \
-  --channel toolcall --channel-policy fixed --max-turns "$MAX_TURNS" --max-output-tokens "$MAX_OUT" --seed "$SEED" --no-hero \
+  --permissions auto --channel toolcall --channel-policy fixed --max-turns "$MAX_TURNS" --max-output-tokens "$MAX_OUT" --seed "$SEED" --no-hero \
   > "$LOGDIR/agent.log" 2> "$LOGDIR/agent.err"
 code=$?
 reason="(journal)"

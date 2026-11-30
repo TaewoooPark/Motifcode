@@ -63,7 +63,7 @@ function setup(allowedTools = ["echo", "business"]) {
 }
 
 async function run(f: ReturnType<typeof setup>, model: MockModel, options: { print?: boolean; trust?: boolean; bundle?: string; maxTurns?: number; resume?: string } = {}) {
-  const argv = [...(options.resume ? ["resume", options.resume] : ["echo 한글 and inspect the business result"]), "--endpoint", model.endpoint, "--no-hero", "--max-turns", String(options.maxTurns ?? 8), "--mcp-config", f.configPath, ...(options.trust === false ? [] : ["--trust-mcp", f.hash]), ...(options.print === false ? [] : ["--print"])];
+  const argv = [...(options.resume ? ["resume", options.resume] : ["echo 한글 and inspect the business result"]), "--endpoint", model.endpoint, "--no-hero", "--permissions", "auto", "--max-turns", String(options.maxTurns ?? 8), "--mcp-config", f.configPath, ...(options.trust === false ? [] : ["--trust-mcp", f.hash]), ...(options.print === false ? [] : ["--print"])];
   return new Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }>((done, reject) => {
     const child = spawn(process.execPath, [...(options.bundle ? [options.bundle] : [join(REPO, "node_modules/tsx/dist/cli.mjs"), MAIN]), ...argv], {
       cwd: f.dir, env: { PATH: process.env.PATH, HOME: f.dir, TMPDIR: tmpdir(), NO_COLOR: "1", MOTIF_API_KEY: "synthetic-model-key", OPENAI_API_KEY: "synthetic-other-key" }, stdio: ["ignore", "pipe", "pipe"],

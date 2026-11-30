@@ -43,6 +43,12 @@ A standalone `--` ends flag and subcommand recognition. Everything after it is
 the task, so `motif -p -- "--help"` asks about `--help` instead of printing CLI
 help (plain `motif --help` still prints help).
 
+One-shot and print runs ask before executing tools that require approval. The
+prompt goes to stderr when stdin and stderr are terminals, so print stdout
+contains only the final answer. Without an approval terminal, those calls are
+refused. Use `--permissions auto` for unattended runs where you intend to
+authorize those calls.
+
 One-shot and print runs save their session records in `.motif/sessions/`.
 Use `--journal <path>` to choose an output file. In print mode (`-p`), the
 path must be new. An existing path is preserved and the command exits before

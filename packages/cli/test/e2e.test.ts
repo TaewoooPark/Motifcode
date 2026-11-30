@@ -24,6 +24,7 @@ import { systemPromptHash } from "@motifcode/protocol";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "../../..");
 const MAIN = join(REPO, "packages/cli/src/main.ts");
+const APPROVAL_TTY = join(HERE, "fixtures/approval-tty.cjs");
 
 interface ChatBody {
   messages: { role: string; content?: string; tool_calls?: unknown[] }[];
@@ -100,25 +101,41 @@ interface RunResult {
   stderr: string;
 }
 
-function runCli(argv: string[], cwd: string, env: Record<string, string> = {}, onSpawn?: (child: ChildProcess) => void): Promise<RunResult> {
+function runCli(argv: string[], cwd: string, env: Record<string, string> = {}, onSpawn?: (child: ChildProcess) => void, approvalReply?: string | null): Promise<RunResult> {
   // The key is stripped from the inherited environment, and HOME points at an
   // empty directory, so neither a developer's own MOTIF_API_KEY nor their
   // ~/.motif/.env can make the unauthenticated cases pass by accident.
   const inherited = { ...process.env };
   for (const key of ["OPENROUTER_API_KEY", "MOTIF_API_KEY", "MOTIF_MORPHFACTORY_API_KEY", "MOTIF_ENDPOINT", "MOTIF_MODEL"]) delete inherited[key];
   const home = mkdtempSync(join(tmpdir(), "motif-home-"));
+  const hasApprovalInput = approvalReply !== undefined;
+  if (hasApprovalInput) {
+    // Keep stdout and stderr separately assertable without a platform-specific PTY dependency.
+    inherited.NODE_OPTIONS = [inherited.NODE_OPTIONS, `--require ${JSON.stringify(APPROVAL_TTY)}`].filter(Boolean).join(" ");
+  }
   return new Promise((resolveRun) => {
     const child = spawn(
       process.execPath,
       [join(REPO, "node_modules/tsx/dist/cli.mjs"), MAIN, ...argv],
-      { cwd, env: { ...inherited, HOME: home, NO_COLOR: "1", ...env }, stdio: ["ignore", "pipe", "pipe"] },
+      { cwd, env: { ...inherited, HOME: home, NO_COLOR: "1", ...env }, stdio: [hasApprovalInput ? "pipe" : "ignore", "pipe", "pipe"] },
     );
     onSpawn?.(child);
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (c: Buffer) => (stdout += c.toString()));
-    child.stderr.on("data", (c: Buffer) => (stderr += c.toString()));
-    child.on("close", (code) => resolveRun({ code, stdout, stderr }));
+    child.stdout!.on("data", (c: Buffer) => (stdout += c.toString()));
+    const approvalTimeout = hasApprovalInput ? setTimeout(() => child.kill("SIGKILL"), 12_000) : undefined;
+    let replied = false;
+    child.stderr!.on("data", (c: Buffer) => {
+      stderr += c.toString();
+      if (hasApprovalInput && !replied && stderr.includes("[y/N]")) {
+        replied = true;
+        child.stdin?.end(approvalReply ?? undefined);
+      }
+    });
+    child.on("close", (code) => {
+      clearTimeout(approvalTimeout);
+      resolveRun({ code, stdout, stderr });
+    });
   });
 }
 
@@ -565,7 +582,7 @@ globalThis.Date = class extends Date {
       return toolCall("bash", { command: "sleep 20" });
     });
     await server.start();
-    const stopped = await runCli(["run the command", "--endpoint", server.endpoint, "--no-hero"], dir, {}, (c) => (child = c));
+    const stopped = await runCli(["run the command", "--permissions", "auto", "--endpoint", server.endpoint, "--no-hero"], dir, {}, (c) => (child = c));
     expect(stopped.code, `${stopped.stdout}\n${stopped.stderr}`).toBe(130);
 
     const sessions = join(dir, ".motif", "sessions");
@@ -756,24 +773,74 @@ globalThis.Date = class extends Date {
     expect(server.bodies).toHaveLength(0);
   }, 30_000);
 
-  it("refuses a write in print mode under the default ask policy, without creating the file", async () => {
-    server = new MockServer((turn) => turn === 1
-      ? toolCall("write", { path: "ask-marker.txt", content: "APPROVAL_TEST" })
-      : "</think>Finished without the write.");
-    await server.start();
-    const result = await runCli(["write the marker", "--print", "--max-turns", "3", "--endpoint", server.endpoint, "--no-hero"], dir);
-    expect(result.stderr).toContain("refused write");
-    expect(existsSync(join(dir, "ask-marker.txt"))).toBe(false);
-  }, 30_000);
+  describe.each(["print", "one-shot"] as const)("%s mode approvals", (mode) => {
+    const cases = [
+      { name: "allows an explicit yes", reply: "y\n", allowed: true },
+      { name: "denies an explicit no", reply: "n\n", allowed: false },
+      { name: "denies EOF", reply: null, allowed: false },
+      { name: "denies an unsubmitted yes at EOF", reply: "y", allowed: false },
+      { name: "refuses non-terminal input", allowed: false },
+      { name: "allows an explicit auto policy without prompting", auto: true, allowed: true },
+    ];
 
-  it("writes in print mode under an explicit auto policy", async () => {
-    server = new MockServer((turn) => turn === 1
-      ? toolCall("write", { path: "auto-marker.txt", content: "AUTO_TEST" })
-      : "</think>Finished with the write.");
+    it.each(cases)("$name", async ({ reply, auto, allowed }) => {
+      server = new MockServer((turn) => {
+        if (turn === 1) return toolCall("write", { path: "approval-marker.txt", content: "APPROVAL_TEST" });
+        if (mode === "print") return "</think>Finished.";
+        return toolCall("done", { summary: "Finished.", ...(turn > 2 ? { confirm: true } : {}) });
+      });
+      await server.start();
+      const result = await runCli([
+        "write the marker", "--endpoint", server.endpoint, "--no-hero", "--max-turns", "4",
+        ...(mode === "print" ? ["--print"] : []), ...(auto ? ["--permissions", "auto"] : []),
+      ], dir, {}, undefined, reply);
+      expect(result.code, result.stderr).toBe(0);
+      if (mode === "print") expect(result.stdout).toBe("Finished.\n");
+      if (reply !== undefined) {
+        expect(result.stderr).toContain("[y/N]");
+        expect(result.stderr).toContain("approval-marker.txt");
+      } else if (auto) {
+        expect(result.stderr).not.toMatch(/refused|\[y\/N\]/);
+      } else {
+        expect(result.stderr).toContain("refused write");
+      }
+      const marker = join(dir, "approval-marker.txt");
+      if (allowed) expect(readFileSync(marker, "utf8")).toBe("APPROVAL_TEST");
+      else expect(existsSync(marker)).toBe(false);
+    }, 30_000);
+  });
+
+  it.each([
+    { agent: "tester", auto: false, tool: "write" },
+    { agent: "explorer", auto: true, tool: "bash" },
+  ])("keeps the $agent child's write restricted", async ({ agent, auto, tool }) => {
+    const delegated = "Attempt the delegated marker";
+    server = new MockServer((_turn, body) => {
+      const attempts = body.messages.filter((m) => m.role === "assistant").length;
+      if (body.messages.some((m) => m.content === delegated)) {
+        if (attempts === 0) {
+          return tool === "write"
+            ? toolCall("write", { path: "delegated-marker.txt", content: "DELEGATED_TEST" })
+            : toolCall("bash", { command: "printf DELEGATED_TEST > delegated-marker.txt" });
+        }
+        return toolCall("done", { summary: "Child finished.", ...(attempts > 1 ? { confirm: true } : {}) });
+      }
+      if (attempts === 0) return toolCall("task", { agent, prompt: delegated });
+      return toolCall("done", { summary: "Parent finished.", ...(attempts > 1 ? { confirm: true } : {}) });
+    });
     await server.start();
-    const result = await runCli(["write the marker", "--print", "--permissions", "auto", "--max-turns", "3", "--endpoint", server.endpoint, "--no-hero"], dir);
-    expect(result.stderr).not.toContain("refused");
-    expect(readFileSync(join(dir, "auto-marker.txt"), "utf8")).toBe("AUTO_TEST");
+    const result = await runCli([
+      "Delegate the write", "--endpoint", server.endpoint, "--no-hero",
+      ...(auto ? ["--permissions", "auto"] : []),
+    ], dir);
+    expect(result.code, result.stderr).toBe(0);
+    const childResult = server.bodies
+      .filter((body) => body.messages.some((m) => m.content === delegated))
+      .flatMap((body) => body.messages)
+      .find((m) => m.role === "tool");
+    expect(childResult?.content).toMatch(auto ? /permission|not permitted|read-only|sandbox/i : /declined this tool call/);
+    if (!auto) expect(result.stderr).toContain("refused write");
+    expect(existsSync(join(dir, "delegated-marker.txt"))).toBe(false);
   }, 30_000);
 
   it("refuses uncertain writes before contacting the model, including old false flags", async () => {
@@ -943,7 +1010,7 @@ describe("the credential", () => {
           : toolCall("done", { summary: "s", confirm: true }),
     );
     await server.start();
-    const r = await runCli(["t", "--endpoint", server.endpoint, "--no-hero"], dir, { MOTIF_API_KEY: "sk-hidden", MOTIF_MORPHFACTORY_API_KEY: "mf-hidden", OPENROUTER_API_KEY: "or-hidden" });
+    const r = await runCli(["t", "--permissions", "auto", "--endpoint", server.endpoint, "--no-hero"], dir, { MOTIF_API_KEY: "sk-hidden", MOTIF_MORPHFACTORY_API_KEY: "mf-hidden", OPENROUTER_API_KEY: "or-hidden" });
     expect(r.code).toBe(0);
     // The header carried it; the tool result did not.
     expect(server.headers[0]!["authorization"]).toBe("Bearer sk-hidden");
@@ -970,7 +1037,7 @@ describe("the credential", () => {
           : toolCall("done", { summary: "s", confirm: true }),
     );
     await server.start();
-    await runCli(["t", "--endpoint", server.endpoint, "--no-hero"], dir);
+    await runCli(["t", "--permissions", "auto", "--endpoint", server.endpoint, "--no-hero"], dir);
     const second = server.bodies[1]!.messages;
     const assistant = second.find((m) => m.role === "assistant") as { tool_calls?: { id: string; function: { name: string } }[] };
     expect(assistant.tool_calls?.[0]?.function.name).toBe("bash");

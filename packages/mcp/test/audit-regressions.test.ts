@@ -169,7 +169,7 @@ describe("independent MCP review regressions", () => {
     const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
     // Load TypeScript into this exact process: a tsx CLI wrapper would make
     // signaling the child ambiguous and would not test the product lifecycle.
-    const child = spawn(process.execPath, ["--import", join(repo, "node_modules/tsx/dist/loader.mjs"), join(repo, "packages/cli/src/main.ts"), "wait", "--print", "--max-turns", "2", "--endpoint", `http://127.0.0.1:${address.port}`, "--mcp-config", configPath, "--trust-mcp", configHash(config)], { cwd: dir, env: { PATH: process.env.PATH, HOME: dir, NO_COLOR: "1" }, stdio: ["ignore", "ignore", "ignore"] });
+    const child = spawn(process.execPath, ["--import", join(repo, "node_modules/tsx/dist/loader.mjs"), join(repo, "packages/cli/src/main.ts"), "wait", "--print", "--permissions", "auto", "--max-turns", "2", "--endpoint", `http://127.0.0.1:${address.port}`, "--mcp-config", configPath, "--trust-mcp", configHash(config)], { cwd: dir, env: { PATH: process.env.PATH, HOME: dir, NO_COLOR: "1" }, stdio: ["ignore", "ignore", "ignore"] });
     const closed = new Promise<void>((done) => child.once("close", () => done()));
     let pid: number | undefined;
     try {

@@ -1,5 +1,9 @@
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
+import type { ToolInvocation } from "@motifcode/core";
+import { sanitize } from "@motifcode/tui";
+
+type ApprovalCall = Pick<ToolInvocation, "name" | "arguments">;
 
 /** Where a `--permissions ask` decision is read from and reported to. */
 export interface ApprovalChannel {
@@ -7,31 +11,57 @@ export interface ApprovalChannel {
   output: Writable;
   /** A person can answer only when both input and output are terminals. */
   interactive: boolean;
+  signal?: AbortSignal;
 }
 
-/**
- * Decides one gated tool call for a one-shot or print run. With a terminal the
- * person is asked on the output stream (stderr, so stdout stays the final
- * answer). Without one, or when input ends before an answer, the call is
- * refused: missing input never means consent.
- */
-export function askForApproval(call: { name: string }, channel: ApprovalChannel): Promise<"allow" | "deny"> {
-  if (!channel.interactive) {
-    channel.output.write(`refused ${call.name}: --permissions ask has no approval channel in this run; use --permissions auto to allow it\n`);
+/** Keep model-provided arguments single-line, bounded and inert on a terminal. */
+function preview(value: unknown): string {
+  const text = typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+  const limit = 240;
+  return JSON.stringify(sanitize(text.slice(0, limit))) + (text.length > limit ? "…" : "");
+}
+
+function describe(call: ApprovalCall): string {
+  const args = call.arguments;
+  switch (call.name) {
+    case "bash": return `Command ${preview(args.command)}`;
+    case "write": return `File ${preview(args.path)}, content ${preview(args.content)}`;
+    case "apply_patch": return `Patch ${preview(args.patch)}`;
+    case "term": return `Terminal input ${preview(args.keystrokes)}`;
+    case "mcp": return `MCP ${preview(args.server)} / ${preview(args.method)}, arguments ${preview(args.args)}`;
+    default: return preview(args);
+  }
+}
+
+/** Ask on stderr. Missing input or cancellation never means consent. */
+export function askForApproval(call: ApprovalCall, channel: ApprovalChannel): Promise<"allow" | "deny"> {
+  const { input, output, signal } = channel;
+  if (signal?.aborted) return Promise.resolve("deny");
+  if (!channel.interactive || !input.readable) {
+    output.write(`refused ${call.name}: --permissions ask has no approval channel in this run; use --permissions auto to allow it\n`);
     return Promise.resolve("deny");
   }
   return new Promise((resolve) => {
-    const rl = createInterface({ input: channel.input, output: channel.output, terminal: false });
+    const rl = createInterface({ input, output, terminal: false });
     let settled = false;
-    const finish = (verdict: "allow" | "deny"): void => {
+    const finish = (verdict: "allow" | "deny", answered = false): void => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", onAbort);
       rl.close();
+      if (!answered) output.write("\n");
       resolve(verdict);
     };
-    rl.once("close", () => finish("deny"));
+    const onAbort = (): void => finish("deny");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    rl.once("close", onAbort);
+    rl.once("error", onAbort);
+    output.write(`${describe(call)}\n`);
     rl.question(`Allow ${call.name}? [y/N] `, (answer) => {
-      finish(/^(?:y|yes)$/i.test(answer.trim()) ? "allow" : "deny");
+      // Readline emits an unterminated last line at EOF. Only a submitted
+      // answer can grant permission.
+      if (input.readableEnded) { finish("deny"); return; }
+      finish(/^(?:y|yes)$/i.test(answer.trim()) ? "allow" : "deny", true);
     });
   });
 }

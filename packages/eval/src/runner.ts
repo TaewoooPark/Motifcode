@@ -143,6 +143,7 @@ async function runAgent(
     "--journal", journalPath,
     "--endpoint", opts.endpoint,
     "--model", opts.model,
+    "--permissions", "auto",
     "--channel", harness.initial_channel,
     "--channel-policy", harness.channel_policy,
     "--max-turns", String(budgets.max_turns),
