@@ -18,6 +18,14 @@ describe("mentions", () => {
     expect(mentionAt("한글 @파일", 5)).toEqual({ start: 3, end: 6, query: "파" });
   });
 
+  it("decodes a completed quoted directory and includes the typed suffix in the query", () => {
+    const beforeCursor = '📂 @' + formatMention('a "b"/') + "fi";
+    const cursor = [...beforeCursor].length;
+    expect(mentionAt(beforeCursor + "le now", cursor)).toEqual({
+      start: 2, end: cursor + 2, query: 'a "b"/fi',
+    });
+  });
+
   it("lists every mention in a message", () => {
     expect(mentionsIn("fix @src/a.ts and @skill:commit, not me@x.y")).toEqual(["src/a.ts", "skill:commit,"]);
     expect(mentionsIn("nothing here")).toEqual([]);
@@ -31,9 +39,10 @@ describe("mentions", () => {
     expect(mentionsIn('@"a b"c')).toEqual(['"a']);
   });
 
-  it("quotes a chosen path only when it contains whitespace or a double quote", () => {
+  it("quotes a chosen path that could otherwise be split or changed", () => {
     expect(formatMention("meeting notes.txt")).toBe('"meeting notes.txt"');
     expect(formatMention("src/a.ts")).toBe("src/a.ts");
+    expect(formatMention("notes!")).toBe('"notes!"');
     expect(formatMention('"notes"')).toBe('"\\"notes\\""');
     expect(formatMention('quarter "final".txt')).toBe('"quarter \\"final\\".txt"');
   });

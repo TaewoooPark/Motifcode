@@ -1,6 +1,6 @@
 /** One skill invocation path for print, one-shot and interactive input. */
 import type { SkillRegistry } from "@motifcode/skills";
-import { mentionsIn } from "@motifcode/tui";
+import { parseMentions, type ParsedMention } from "@motifcode/tui";
 import { expandMentions, mcpSetupMentions, skillSetupMentions, pluginSetupMentions } from "./files.js";
 
 export interface ExpandedSkillInput { task: string; attached: string[]; errors: string[]; }
@@ -10,8 +10,12 @@ export function expandSkillInput(text: string, opts: { cwd: string; skills: Skil
     const loaded = opts.skills.load(slash[1]!, { invocation: "user", arguments: slash[2] ?? "", cwd: opts.cwd });
     return { task: loaded.output, attached: loaded.ok ? [`skill:${slash[1]}`] : [], errors: loaded.ok ? [] : [loaded.output] };
   }
-  const mentions = mentionsIn(text);
-  const explicit = new Set(mentions.filter(m=>m.startsWith("skill:")).map(m=>m.slice(6)));
+  const fileMentions: ParsedMention[] = [];
+  const explicit = new Set<string>();
+  for (const mention of parseMentions(text)) {
+    if (!mention.quoted && mention.value.startsWith("skill:")) explicit.add(mention.value.slice(6));
+    else fileMentions.push(mention);
+  }
   // Codex-native explicit syntax. Unknown $words stay ordinary user text.
   for (const match of text.matchAll(/(?:^|\s)\$([\w][\w:-]*)\b/g)) if (opts.skills.get(match[1]!)) explicit.add(match[1]!);
   const input = text
@@ -32,7 +36,7 @@ export function expandSkillInput(text: string, opts: { cwd: string; skills: Skil
     const result = opts.skills.load(name, { invocation: "model", cwd: opts.cwd });
     if (result.ok) bodies.set(name, result.output);
   }
-  const expanded = expandMentions(text, [...mentions.filter(m=>!m.startsWith("skill:")), ...[...bodies.keys()].map(n=>`skill:${n}`)], {
+  const expanded = expandMentions(text, [...fileMentions, ...[...bodies.keys()].map(n=>`skill:${n}`)], {
     cwd: opts.cwd, renderSkill: name=>bodies.get(name),
   });
   return { ...expanded, errors };

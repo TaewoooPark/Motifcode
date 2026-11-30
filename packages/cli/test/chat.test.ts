@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -682,6 +682,73 @@ describe("interactive session", () => {
     expect(sent.match(/<file /g)).toHaveLength(1);
     expect(sent).toContain('<file path="meeting notes.txt">\nMEETING MARKER');
     expect(sent).not.toContain("WRONG FILE");
+  });
+
+  it("attaches the exact picked file that ends in punctuation", async () => {
+    const t = new GateTransport([...reply("read it")]);
+    const s = session(t);
+    open.push(s);
+    writeFileSync(join(s.cwd, "meeting notes!"), "SELECTED FILE\n");
+    writeFileSync(join(s.cwd, "meeting notes"), "WRONG FILE\n");
+    execFileSync("git", ["init", "-q"], { cwd: s.cwd });
+    s.type("Read @meeting");
+    await vi.waitFor(() => expect(s.screen()).toContain("❯ @meeting notes "));
+    s.type("\x1b[B");
+    await vi.waitFor(() => expect(s.screen()).toContain("❯ @meeting notes!"));
+    s.type("\t");
+    await vi.waitFor(() => expect(s.screen()).toContain('> Read @"meeting notes!"'));
+    s.type("then summarize\r");
+    await vi.waitFor(() => expect(s.chat.tasksCompleted).toBe(1));
+    const sent = String(t.seen[0]!.messages[1]!.content);
+    expect(sent.startsWith('Read @"meeting notes!" then summarize')).toBe(true);
+    expect(sent.match(/<file /g)).toHaveLength(1);
+    expect(sent).toContain('<file path="meeting notes!">\nSELECTED FILE');
+    expect(sent).not.toContain("WRONG FILE");
+  });
+
+  it("does not attach a different file when the picked file disappears", async () => {
+    const t = new GateTransport([...reply("read it")]);
+    const s = session(t);
+    open.push(s);
+    const picked = join(s.cwd, "project plans!");
+    writeFileSync(picked, "SELECTED FILE\n");
+    writeFileSync(join(s.cwd, "project plans"), "WRONG FILE\n");
+    execFileSync("git", ["init", "-q"], { cwd: s.cwd });
+    s.type("Read @project");
+    await vi.waitFor(() => expect(s.screen()).toContain("❯ @project plans "));
+    s.type("\x1b[B");
+    await vi.waitFor(() => expect(s.screen()).toContain("❯ @project plans!"));
+    s.type("\t");
+    await vi.waitFor(() => expect(s.screen()).toContain('> Read @"project plans!"'));
+    unlinkSync(picked);
+    s.type("then summarize\r");
+    await vi.waitFor(() => expect(s.chat.tasksCompleted).toBe(1));
+    expect(t.seen[0]!.messages[1]!.content).toBe('Read @"project plans!" then summarize');
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    { directory: '"folder"', query: '"fol' },
+    { directory: '"team docs"', query: '"team' },
+  ])("keeps the picker open after completing $directory/", async ({ directory, query }) => {
+    const t = new GateTransport([...reply("read it")]);
+    const s = session(t);
+    open.push(s);
+    mkdirSync(join(s.cwd, directory));
+    writeFileSync(join(s.cwd, directory, "inner.txt"), "NESTED FILE\n");
+    execFileSync("git", ["init", "-q"], { cwd: s.cwd });
+    s.type("Read @" + query);
+    await vi.waitFor(() => expect(s.screen()).toContain("❯ @" + directory + "/ "));
+    s.type("\t");
+    s.type("inn");
+    await vi.waitFor(() => expect(s.screen()).toContain("❯ @" + directory + "/inner.txt"));
+    s.type("\t");
+    s.type("then summarize\r");
+    await vi.waitFor(() => expect(s.chat.tasksCompleted).toBe(1));
+    const sent = String(t.seen[0]!.messages[1]!.content);
+    expect(sent.split("\n")[0]).toMatch(/ then summarize$/);
+    expect(sent.match(/<file /g)).toHaveLength(1);
+    expect(sent).toContain('<file path="' + directory + '/inner.txt">\nNESTED FILE');
+    expect(sent).not.toContain("<directory ");
   });
 
   // Windows does not allow `"` in file names.
