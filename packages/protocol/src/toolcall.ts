@@ -657,17 +657,65 @@ export function parseToolCalls(text: string, ctx: RepairContext): ParseResult {
   const unrecoverable: string[] = [];
   let content = "";
   let cursor = 0;
+  let truncated = false;
+
+  // An opener whose closer never arrived, judged with the whole body in hand:
+  // if only the closing *tag* is missing the object parses as written and is
+  // recoverable. If the JSON itself was cut off, it is a partial command that
+  // a bracket balancer will happily turn into a syntactically valid whole one,
+  // and running it means running something the model never finished writing.
+  const unclosed = (raw: string): void => {
+    const strict = strictLoad(raw);
+    const obj = strict === null ? null : coerceArgumentsWrapper(strict);
+    const name = obj && typeof obj["name"] === "string" ? (obj["name"] as string) : "";
+    if (obj === null || name === "") {
+      truncated = true;
+      unrecoverable.push(raw);
+      return;
+    }
+    calls.push({
+      name,
+      arguments: asArguments(obj["arguments"]),
+      repaired: true,
+      repair: { kind: "truncation", lossy: false, complete: true },
+    });
+  };
 
   TOOL_CALL_BLOCK_RE.lastIndex = 0;
   for (let m = TOOL_CALL_BLOCK_RE.exec(text); m !== null; m = TOOL_CALL_BLOCK_RE.exec(text)) {
     content += text.slice(cursor, m.index);
     cursor = m.index + m[0].length;
-    const raw = (m[1] ?? "").trim();
+    let raw = (m[1] ?? "").trim();
     const strict = strictLoad(raw);
-    const outcome: RepairOutcome =
+    let outcome: RepairOutcome =
       strict !== null
         ? { value: coerceArgumentsWrapper(strict), info: CLEAN }
         : repairBlockDetailed(raw, ctx);
+
+    // A second opener inside the block. The regex is non-greedy from the
+    // *first* opener, so `<tool_call>{A}<tool_call>{B}</tool_call>` (a block
+    // whose closer the model forgot, then the next call, which Motif's
+    // repetition produces) arrives here as one raw `{A}<tool_call>{B}`. The
+    // quote rungs then read the quotes around the tag as string content and
+    // return one call whose command is A's tail, the tag and B's head glued
+    // together, marked complete because no bracket had to be invented.
+    //
+    // A tag can also be a literal the model meant, `grep '<tool_call>'`. A
+    // strict parse proves that, and so does any rung that guesses nothing: a
+    // non-lossy rung never re-reads a quote, so an opener it accepts sat
+    // inside a string as written. Only a guessed reading is in doubt, and
+    // there the tags are taken at their word: every segment before the last
+    // opener is an opener with no closer, judged exactly like a trailing one,
+    // and the last is the block the closer belongs to.
+    if (strict === null && raw.includes("<tool_call>") && (outcome.value === null || outcome.info.lossy)) {
+      const parts = raw.split("<tool_call>").map((s) => s.trim());
+      raw = parts.pop()!;
+      // An empty segment is a stuttered opener, `<tool_call><tool_call>`: no
+      // payload was started, so nothing was cut off either.
+      for (const part of parts) if (part !== "") unclosed(part);
+      const s = strictLoad(raw);
+      outcome = s !== null ? { value: coerceArgumentsWrapper(s), info: CLEAN } : repairBlockDetailed(raw, ctx);
+    }
     if (outcome.value === null) {
       unrecoverable.push(raw);
       continue;
@@ -687,35 +735,13 @@ export function parseToolCalls(text: string, ctx: RepairContext): ParseResult {
   content += text.slice(cursor);
 
   // A trailing opener with no closer. Usually a length cap, and the reason the
-  // tool path runs non-streaming: with the whole body in hand we can ask
-  // whether only the closing *tag* is missing, or whether the JSON itself was
-  // cut off. The first is recoverable. The second is a partial command that a
-  // bracket balancer will happily turn into a syntactically valid whole one,
-  // and running it means running something the model never finished writing.
-  let truncated = false;
+  // tool path runs non-streaming: with the whole body in hand `unclosed` can
+  // tell a missing closing tag from a payload that was itself cut off.
   const lastOpen = content.lastIndexOf("<tool_call>");
   if (lastOpen !== -1) {
-    truncated = true;
     const raw = content.slice(lastOpen + "<tool_call>".length).trim();
     content = content.slice(0, lastOpen);
-    const strict = strictLoad(raw);
-    if (strict !== null) {
-      const obj = coerceArgumentsWrapper(strict);
-      const name = typeof obj["name"] === "string" ? (obj["name"] as string) : "";
-      if (name !== "") {
-        calls.push({
-          name,
-          arguments: asArguments(obj["arguments"]),
-          repaired: true,
-          repair: { kind: "truncation", lossy: false, complete: true },
-        });
-        truncated = false;
-      } else {
-        unrecoverable.push(raw);
-      }
-    } else {
-      unrecoverable.push(raw);
-    }
+    unclosed(raw);
   }
 
   return { content, calls, unrecoverable, truncated };
