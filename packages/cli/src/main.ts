@@ -31,6 +31,7 @@ import {
   withholdSecrets,
   type LoopEvent,
   type LoopResult,
+  type ToolInvocation,
 } from "@motifcode/core";
 import { DEFAULT_HOOKS } from "@motifcode/hooks";
 import {
@@ -78,6 +79,7 @@ import { commandOnPath, ranFromNpx } from "./install.js";
 import { loginLines, normaliseKeyInput, readSecret, verifyApiKey } from "./login.js";
 import { doctor, formatChecks, worstState } from "./doctor.js";
 import { ToolExecutor } from "./executor.js";
+import { askForApproval } from "./approval.js";
 import { policyForAgent } from "./policy.js";
 import { buildAgentPrompt, buildSystemPrompt } from "./prompt.js";
 import { loadMcpConfig, listMcpPresets, McpSession, McpAuthBroker, resolveServerConfig } from "@motifcode/mcp";
@@ -1161,6 +1163,18 @@ async function main(): Promise<number> {
     });
   };
 
+  // `ask` asks the person on the terminal when there is one, and refuses the
+  // call otherwise (piped or closed input). Missing input never means consent.
+  const approvalChannel = {
+    input: process.stdin,
+    output: process.stderr,
+    interactive: Boolean(process.stdin.isTTY && process.stderr.isTTY),
+    signal: abort.signal,
+  };
+  const approval = permissions === "ask"
+    ? (call: ToolInvocation) => askForApproval(call, approvalChannel)
+    : undefined;
+
   if (printOnly) {
     // The conversational contract without the conversation: a reply ends
     // the task and is written to stdout, nothing else is. For pipes.
@@ -1172,6 +1186,7 @@ async function main(): Promise<number> {
       policy: policyForAgent({ root: cwd, tools: activeToolNames, readOnly: false }),
       timeoutMs: bashTimeout * 1000,
       callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: "root", signal, observe }),
+      ...(approval ? { confirm: approval } : {}),
     });
     try {
       const result = await runLoop({
@@ -1217,6 +1232,16 @@ async function main(): Promise<number> {
   // Attach the key handler before the loop starts, so the shortcut the status
   // line offers exists for the whole session.
   screen.attachInput(process.stdin, undefined, stop);
+  const oneShotApproval = approval && (async (call: ToolInvocation) => {
+    if (!approvalChannel.interactive || !screen.interactiveInput) return approval(call);
+    // Give readline exclusive input in canonical mode while the prompt is up.
+    screen.suspendInput();
+    try {
+      return await approval(call);
+    } finally {
+      if (!abort.signal.aborted && process.stdin.readable) screen.attachInput(process.stdin, undefined, stop);
+    }
+  });
 
   const emit = (e: LoopEvent) => {
     if (e.type !== "stream") rootSink(e);
@@ -1234,6 +1259,7 @@ async function main(): Promise<number> {
     policy: policyForAgent({ root: cwd, tools: activeToolNames, readOnly: false }),
     timeoutMs: bashTimeout * 1000,
     callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: "root", signal, observe }),
+    ...(oneShotApproval ? { confirm: oneShotApproval } : {}),
     onHook: (event, label, ok) => emit({ type: "hook", event, label, ok }),
     runAgent: async (name, prompt) => {
       const def = agents.get(name);
@@ -1264,6 +1290,7 @@ async function main(): Promise<number> {
           skills,
           timeoutMs: bashTimeout * 1000,
           callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: childScope.scopeId, signal, observe }),
+          ...(oneShotApproval ? { confirm: oneShotApproval } : {}),
           policy: policyForAgent({
             root: cwd,
             tools: CORE_TOOL_NAMES.slice(0, def.toolCount),

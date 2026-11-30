@@ -409,6 +409,15 @@ export class Screen {
     return this.detachInput !== null;
   }
 
+  /** Make room for a line prompt that temporarily owns terminal input. */
+  suspendInput(): void {
+    if (!this.detachInput) return;
+    this.closeOutputView();
+    this.detachInput();
+    this.detachInput = null;
+    this.clearFooter();
+  }
+
   toggleThinking(): void {
     const before = this.renderOptions;
     this.showThinking = !this.showThinking;
