@@ -30,6 +30,7 @@ import {
   saveApiKey,
   saveApiKeyWithRollback,
   upsertDotenv,
+  toolEnvironment,
   withholdSecrets,
 } from "../src/config.js";
 
@@ -206,6 +207,55 @@ describe("resolution", () => {
     const env: NodeJS.ProcessEnv = { MOTIF_API_KEY: "sk-secret", MOTIF_MORPHFACTORY_API_KEY: "sk-morph-secret", OPENROUTER_API_KEY: "sk-or-secret", PATH: "/bin" };
     withholdSecrets(env);
     expect(env).toEqual({ PATH: "/bin" });
+  });
+
+  it("gives tools the environment without anything named like a credential", () => {
+    const env: NodeJS.ProcessEnv = {
+      PATH: "/bin",
+      HOME: "/home/me",
+      NVM_DIR: "/home/me/.nvm",
+      HTTPS_PROXY: "http://proxy:3128",
+      SSH_AUTH_SOCK: "/tmp/agent.sock",
+      GIT_ASKPASS: "/usr/libexec/askpass",
+      GITHUB_TOKEN: "x",
+      gh_token: "x",
+      AWS_SECRET_ACCESS_KEY: "x",
+      AWS_ACCESS_KEY_ID: "x",
+      AWS_SESSION_TOKEN: "x",
+      ANTHROPIC_API_KEY: "x",
+      STRIPE_APIKEY: "x",
+      MY_DB_PASSWORD: "x",
+      PGPASSWD: "x",
+      GPG_PASSPHRASE: "x",
+      CLIENT_SECRET: "x",
+      GOOGLE_APPLICATION_CREDENTIALS: "x",
+      DEPLOY_PRIVATE_KEY: "x",
+      MYSQL_PWD: "x",
+      MOTIF_API_KEY: "x",
+    };
+    expect(toolEnvironment(env)).toEqual({
+      PATH: "/bin",
+      HOME: "/home/me",
+      NVM_DIR: "/home/me/.nvm",
+      HTTPS_PROXY: "http://proxy:3128",
+      SSH_AUTH_SOCK: "/tmp/agent.sock",
+      GIT_ASKPASS: "/usr/libexec/askpass",
+    });
+    // A fresh object: the harness's own environment is left as it was.
+    expect(env["GITHUB_TOKEN"]).toBe("x");
+  });
+
+  it("lets through exactly the names MOTIF_SHELL_PASS_ENV lists, never a model key", () => {
+    const env: NodeJS.ProcessEnv = {
+      MOTIF_SHELL_PASS_ENV: " GITHUB_TOKEN,,npm_token  OPENROUTER_API_KEY ",
+      GITHUB_TOKEN: "gh",
+      NPM_TOKEN: "npm",
+      AWS_SECRET_ACCESS_KEY: "aws",
+      OPENROUTER_API_KEY: "or",
+    };
+    // Names are matched as written: the environment is case-sensitive, and
+    // `npm_token` is not the variable that is set.
+    expect(toolEnvironment(env)).toEqual({ MOTIF_SHELL_PASS_ENV: env["MOTIF_SHELL_PASS_ENV"], GITHUB_TOKEN: "gh" });
   });
 });
 

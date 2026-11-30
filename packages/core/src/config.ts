@@ -246,6 +246,57 @@ export function withholdSecrets(env: NodeJS.ProcessEnv): void {
   delete env[ENV_MORPHFACTORY_API_KEY];
 }
 
+/** Names a person lists to let a credential through to the tools anyway. */
+export const ENV_SHELL_PASS = "MOTIF_SHELL_PASS_ENV";
+
+/**
+ * Parts of a variable name that mark it as a credential, matched anywhere in
+ * the upper-cased name. `PASS` on its own is deliberately not one of them:
+ * `GIT_ASKPASS` and `SSH_ASKPASS` hold the path of a program git needs to ask
+ * for a password, not a password.
+ */
+const SECRET_NAME_PARTS = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "API_KEY", "APIKEY", "PRIVATE_KEY", "ACCESS_KEY"];
+/** Credentials whose names carry none of those parts. */
+const SECRET_NAMES = new Set(["MYSQL_PWD", "NPM_CONFIG__AUTH"]);
+
+/**
+ * The environment a command the agent runs is given: `bash`, `term`,
+ * `git apply` and a `!command` typed at the prompt.
+ *
+ * `withholdSecrets` removes the model keys, but the person's shell usually
+ * holds more than that — a `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, an
+ * `NPM_TOKEN` — and every one of them was one `env` away from a tool result,
+ * the next model request and the journal.
+ *
+ * A denylist, where the hook environment is an allowlist. A hook is a
+ * formatter with no reason to see anything but `PATH`; `bash` is the person's
+ * own development shell, and it needs whatever they set up for it: `NVM_DIR`,
+ * `JAVA_HOME`, `GOPATH`, a proxy, a `PKG_CONFIG_PATH`. An allowlist would break
+ * builds in ways nobody could predict from the list. So the names that look
+ * like credentials go, and everything else stays. `SSH_AUTH_SOCK` stays: its
+ * value is the path of a socket, not a key, and `git push` over SSH needs it.
+ *
+ * A credential the person does want the agent to use — `gh` or `npm publish`
+ * driven through `bash` — is let through by naming it in
+ * `MOTIF_SHELL_PASS_ENV` (`GITHUB_TOKEN,NPM_TOKEN`). That is read from the
+ * process environment only: a `.env` is never copied into it, so a cloned
+ * repository cannot opt itself in. The model keys stay out regardless; they
+ * have already been withheld, and naming them changes nothing.
+ */
+export function toolEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const pass = new Set((env[ENV_SHELL_PASS] ?? "").split(/[\s,]+/).filter((name) => name !== ""));
+  const modelKeys = new Set<string>([ENV_OPENROUTER_API_KEY, ENV_API_KEY, ENV_MORPHFACTORY_API_KEY]);
+  const out: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (modelKeys.has(name)) continue;
+    const upper = name.toUpperCase();
+    const secret = SECRET_NAMES.has(upper) || SECRET_NAME_PARTS.some((part) => upper.includes(part));
+    if (secret && !pass.has(name)) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
 /* ------------------------------------------------------------------ */
 /* writing the credential                                              */
 /* ------------------------------------------------------------------ */

@@ -425,6 +425,11 @@ OpenRouter uses its own stream handling, native tool-result pairing and interrup
 You can also set the provider’s key in the environment or a project `.env`.
 Use `MOTIF_ENDPOINT` to select the endpoint explicitly and `--env-file <path>`
 to read a particular file first. Key-only Infron or Morphfactory installations continue to use their configured provider. The CLI withholds model keys from child processes.
+Commands the agent runs (`bash`, `term`, `apply_patch`) and `!command` lines also start without
+variables whose names look like credentials (`TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, `ACCESS_KEY`
+and similar, such as `GITHUB_TOKEN` or `AWS_SECRET_ACCESS_KEY`); everything else, `SSH_AUTH_SOCK`
+included, is passed. To let one through, for example for `gh` or `npm publish`, name it in your
+environment: `MOTIF_SHELL_PASS_ENV=GITHUB_TOKEN,NPM_TOKEN motif`. Model keys are never passed.
 
 
 ---
