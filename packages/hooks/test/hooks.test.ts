@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { runHook, runHooks, runShell, selectHooks, wasBlocked, type HookConfig } from "../src/index.js";
 
 describe("matching", () => {
@@ -132,5 +132,25 @@ describe("process groups", () => {
     const r = await runShell("echo before; sleep 30", { timeoutMs: 200 });
     expect(r.timedOut).toBe(true);
     expect(r.output).toContain("before");
+  }, 8000);
+
+  it("does not call a command that already exited a timeout", async () => {
+    // The 50 ms after `exit` is for collecting output. A timeout that came due
+    // inside it used to mark a command that finished with 0 as timed out. Only
+    // setTimeout is faked, so the order is fixed: the limit (10 ms) falls
+    // before the grace (50 ms), and the real exit is seen as the grace timer
+    // appearing. The background sleep holds the pipes so `close` cannot
+    // settle the result first.
+    const realSetTimeout = globalThis.setTimeout;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = runShell("sleep 2 & echo work-done", { timeoutMs: 10 });
+      while (vi.getTimerCount() < 2) await new Promise((r) => realSetTimeout(r, 5));
+      vi.advanceTimersByTime(60);
+      const r = await pending;
+      expect({ code: r.code, timedOut: r.timedOut }).toEqual({ code: 0, timedOut: false });
+    } finally {
+      vi.useRealTimers();
+    }
   }, 8000);
 });
