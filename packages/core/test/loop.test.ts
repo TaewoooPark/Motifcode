@@ -589,12 +589,16 @@ describe("repair turn", () => {
 describe("loop detection", () => {
   it("stops when the same action repeats with the same result", async () => {
     // Motif's chat teacher was trained against repetition as an explicit
-    // anti-pattern, which means it is a real behaviour to guard against.
+    // anti-pattern, which means it is a real behaviour to guard against. The
+    // third identical turn draws one reminder; the fourth, ignoring it, ends
+    // the session.
     const { events, emit } = collect();
     const transport = new ScriptedTransport([toolCallBody("bash", { command: "ls" })], true);
     const r = await runLoop({ ...base, transport, executor: okExecutor, emit, maxTurns: 20 });
     expect(r.reason).toBe("loop_detected");
+    expect(r.turns).toBe(4);
     expect(kinds(events, "loop_detected")).toHaveLength(1);
+    expect(loopNotices(events)).toHaveLength(1);
   });
 
   it("keeps going when the same action makes progress", async () => {
@@ -628,6 +632,128 @@ describe("loop detection", () => {
     const stalled = new LoopGuard();
     expect([1, 2, 3, 4, 5].map((i) => stalled.observe(sig(`try ${i}`), "no such file").tripped))
       .toEqual([false, false, false, false, true]);
+  });
+});
+
+function loopNotices(events: LoopEvent[]) {
+  return (kinds(events, "notice") as Extract<LoopEvent, { type: "notice" }>[]).filter((n) =>
+    n.text.startsWith("loop guard:"),
+  );
+}
+
+/** The last harness turn in a request, which is where a reminder lands. */
+function lastUserText(transport: ScriptedTransport, request: number): string {
+  const msgs = transport.seen[request]!.messages;
+  return String(msgs[msgs.length - 1]!.content);
+}
+
+describe("loop reminder", () => {
+  const read = toolCallBody("read", { path: "src/parse.ts" });
+  const sameFile: Executor = { run: async () => ({ ok: true, output: "1\texport const parse = () => 1;" }) };
+
+  it("reminds before stopping, so a model that then finishes ends as done", async () => {
+    // The guard used to end the session at the third identical read with no
+    // word to the model. One reminder costs a turn; the old rule cost the run.
+    const { events, emit } = collect();
+    const transport = new ScriptedTransport([read, read, read, doneBody("parse returns 1"), doneBody("parse returns 1", { confirm: true })]);
+    const r = await runLoop({ ...base, transport, executor: sameFile, emit });
+    expect(r.reason).toBe("done");
+    expect(r.turns).toBe(5);
+    expect(kinds(events, "loop_detected")).toHaveLength(0);
+    expect(loopNotices(events)).toHaveLength(1);
+    // The reminder is concrete: the call and the output it keeps getting.
+    const reminder = lastUserText(transport, 3);
+    expect(reminder).toContain('read {"path":"src/parse.ts"}');
+    expect(reminder).toContain("export const parse = () => 1;");
+    expect(reminder).toContain("3 turns in a row");
+    expect(reminder).toContain("another turn that repeats this ends the session");
+  });
+
+  it("stops when the model repeats the call after the reminder", async () => {
+    const { events, emit } = collect();
+    const transport = new ScriptedTransport([read], true);
+    const r = await runLoop({ ...base, transport, executor: sameFile, emit, maxTurns: 20 });
+    expect(r.reason).toBe("loop_detected");
+    expect(r.turns).toBe(4);
+    expect(loopNotices(events)).toHaveLength(1);
+    const detected = kinds(events, "loop_detected") as Extract<LoopEvent, { type: "loop_detected" }>[];
+    expect(detected.map((d) => d.repeats)).toEqual([4]);
+  });
+
+  it("with loopWarnings 0 stops on the first trip, as before reminders existed", async () => {
+    // The comparison setting for rows measured under the old rule.
+    const { events, emit } = collect();
+    const transport = new ScriptedTransport([read], true);
+    const r = await runLoop({ ...base, transport, executor: sameFile, emit, maxTurns: 20, loopWarnings: 0 });
+    expect(r.reason).toBe("loop_detected");
+    expect(r.turns).toBe(3);
+    expect(loopNotices(events)).toHaveLength(0);
+    expect(transport.seen).toHaveLength(3);
+  });
+
+  it("gives a new repetition its own reminder once the model broke the last one", async () => {
+    const { events, emit } = collect();
+    const ls = toolCallBody("bash", { command: "ls" });
+    const transport = new ScriptedTransport([
+      read, read, read, ls, ls, ls,
+      doneBody("d"), doneBody("d", { confirm: true }),
+    ]);
+    const executor: Executor = {
+      run: async (c) => ({ ok: true, output: c.name === "read" ? "1\tfile" : "listing" }),
+    };
+    const r = await runLoop({ ...base, transport, executor, emit });
+    expect(r.reason).toBe("done");
+    expect(loopNotices(events)).toHaveLength(2);
+    expect(lastUserText(transport, 6)).toContain('bash {"command":"ls"}');
+  });
+
+  it("reminds a model waiting on a silent build instead of ending it", async () => {
+    // The `term` tool says to send empty keystrokes to wait longer, so three
+    // identical waits are the model following instructions. The reminder
+    // points at another way to check, and taking it continues the session.
+    const { events, emit } = collect();
+    const wait = toolCallBody("term", { keystrokes: "", duration_s: 30 });
+    const transport = new ScriptedTransport([
+      toolCallBody("term", { keystrokes: "make -j8\n", duration_s: 30 }),
+      wait, wait, wait,
+      toolCallBody("term", { keystrokes: "ls build\n", duration_s: 1 }),
+      doneBody("built"), doneBody("built", { confirm: true }),
+    ]);
+    const executor: Executor = {
+      run: async (c) => ({
+        ok: true,
+        output: c.arguments["keystrokes"] === "" ? "(no output yet — send empty keystrokes to wait longer)"
+          : c.arguments["keystrokes"] === "ls build\n" ? "app" : "cc -c a.c",
+      }),
+    };
+    const r = await runLoop({ ...base, transport, executor, emit });
+    expect(r.reason).toBe("done");
+    expect(loopNotices(events)).toHaveLength(1);
+    expect(lastUserText(transport, 4)).toContain("Waiting again with empty keystrokes has not changed anything");
+  });
+
+  it("does not add the tool-failure instruction on top of a reminder", async () => {
+    const { events, emit } = collect();
+    const cat = toolCallBody("bash", { command: "cat missing" });
+    const transport = new ScriptedTransport([cat, cat, cat, doneBody("d"), doneBody("d", { confirm: true })]);
+    const r = await runLoop({ ...base, transport, executor: failExecutor, emit, maxRepairs: 5 });
+    expect(r.reason).toBe("done");
+    const repairs = kinds(events, "repair") as Extract<LoopEvent, { type: "repair" }>[];
+    expect(repairs.filter((x) => x.kind === "tool_failure")).toHaveLength(2);
+    const after = transport.seen[3]!.messages.map((m) => String(m.content));
+    expect(after[after.length - 1]).toContain("same output each time");
+    // Turns one and two got the failure instruction; the reminded turn did not.
+    expect(after.filter((t) => t.includes("The command above failed"))).toHaveLength(2);
+  });
+
+  it("escalates once per repetition and resets when the streak breaks", () => {
+    const sig = LoopGuard.signature([{ name: "bash", arguments: { command: "make" } }]);
+    const g = new LoopGuard();
+    const steps = [1, 2, 3, 4].map(() => g.escalate(g.observe(sig, "error: x"), 1));
+    expect(steps).toEqual(["continue", "continue", "warn", "stop"]);
+    expect(g.escalate(g.observe(sig, "progress"), 1)).toBe("continue");
+    expect(g.warnings).toBe(0);
+    expect(g.capture().warnings).toBe(0);
   });
 });
 
