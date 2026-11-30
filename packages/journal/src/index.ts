@@ -31,7 +31,7 @@
  * record and not the agent's.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PROVIDERS, providerForEndpoint, resumeBlock, type LoopCheckpoint, type LoopEvent, type SessionEndReason } from "@motifcode/core";
 import type { ChannelId, Message } from "@motifcode/protocol";
@@ -140,28 +140,49 @@ export interface ScopeIdentity {
   agentName?: string;
 }
 
+const APPEND_EXISTING = constants.O_WRONLY | constants.O_APPEND;
+
 export class Journal {
   private headerWritten = false;
   private seq = 0;
+  private expectedFile?: { dev: bigint; ino: bigint; size: bigint };
 
   constructor(
     readonly path: string,
     private readonly header: JournalHeaderV2,
+    private readonly options: { allowExisting?: boolean } = {},
   ) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   }
 
-  private write(line: JournalLine): void {
+  private write(line: JournalLine, flags = APPEND_EXISTING): void {
     // Synchronous, and one record per write call. An async write that has not
     // flushed when the process dies is exactly the record you needed, and a
     // record split across two writes is the corrupt line that loses the file.
-    appendFileSync(this.path, JSON.stringify(line) + "\n", { encoding: "utf8", mode: 0o600 });
+    const data = Buffer.from(JSON.stringify(line) + "\n", "utf8");
+    const file = openSync(this.path, flags, 0o600);
+    try {
+      // Validate the opened file so a rotated journal or a truncated
+      // transcript cannot acquire records that no longer follow its header.
+      const { dev, ino, size } = fstatSync(file, { bigint: true });
+      const expected = this.expectedFile;
+      if (expected && (dev !== expected.dev || ino !== expected.ino || size !== expected.size)) {
+        throw new Error(`Journal changed during the run: ${this.path}`);
+      }
+      writeFileSync(file, data);
+      this.expectedFile = { dev, ino, size: size + BigInt(data.length) };
+    } finally {
+      closeSync(file);
+    }
   }
 
   private ensureHeader(): void {
     if (this.headerWritten) return;
+    // Only the header can create the file. Later records must never recreate
+    // a journal that disappeared during the run.
+    const flags = APPEND_EXISTING | constants.O_CREAT | (this.options.allowExisting ? 0 : constants.O_EXCL);
+    this.write({ t: "header", header: this.header }, flags);
     this.headerWritten = true;
-    this.write({ t: "header", header: this.header });
   }
 
   record(scope: ScopeIdentity, record: JournalRecordV2): number {
