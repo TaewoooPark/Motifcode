@@ -88,6 +88,10 @@ connectors still require their original host. Clear plugin setup requests load
 [skills guide](https://github.com/TaewoooPark/Motifcode/blob/main/docs/skills.md)
 for selection, scope, updates and compatibility limits.
 
+Pressing Esc during an active `term` call stops the shell and its running commands.
+The next `term` call starts a fresh shell, so the previous shell's working
+directory and environment changes are lost.
+
 Needs Node 20.3+. The bundle is a single file with no runtime dependencies.
 
 Full documentation, the design notes on why this harness is shaped the way it is, and the Korean
