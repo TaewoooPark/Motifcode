@@ -118,6 +118,7 @@ export function encodeKeystrokes(input: string): string {
 export interface TerminalSend {
   output: string;
   alive: boolean;
+  cancelled?: true;
   exitCode?: number;
 }
 
@@ -149,7 +150,9 @@ export function readinessMarker(pid: number, generation: number): string {
  */
 export function readinessProbe(marker: string): string {
   const split = marker.length >> 1;
-  return `echo "${marker.slice(0, split)}""${marker.slice(split)}"\n`;
+  // With piped stdin, Bash can still enable job control (notably on macOS).
+  // Keep its jobs in the detached shell's process group so one signal stops them.
+  return `set +m 2>/dev/null || true\necho "${marker.slice(0, split)}""${marker.slice(split)}"\n`;
 }
 
 export class PersistentShell {
@@ -176,6 +179,7 @@ export class PersistentShell {
     this.exited = false;
     this.exitCode = undefined;
     const capture = (c: Buffer) => {
+      if (this.proc !== proc) return;
       this.buffer += c.toString();
       // Trim from the front, and move the cursor with it, so a long-running
       // session cannot grow without bound and cannot lose its place either.
@@ -187,12 +191,16 @@ export class PersistentShell {
     };
     proc.stdout?.on("data", capture);
     proc.stderr?.on("data", capture);
+    proc.stdin?.on("error", () => {
+      if (this.proc === proc) this.close();
+    });
     proc.on("exit", (code) => {
+      if (this.proc !== proc) return;
       this.exited = true;
       this.exitCode = code ?? undefined;
     });
     proc.on("error", () => {
-      this.exited = true;
+      if (this.proc === proc) this.exited = true;
     });
     this.proc = proc;
     this.ready = this.waitUntilStarted(proc, ++this.spawns);
@@ -225,7 +233,7 @@ export class PersistentShell {
     proc.stdin?.write(readinessProbe(marker));
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
-      if (this.exited) return;
+      if (this.proc !== proc || this.exited) return;
       const at = this.buffer.indexOf(marker, this.cursor);
       if (at !== -1) {
         const eol = this.buffer.indexOf("\n", at);
@@ -248,23 +256,34 @@ export class PersistentShell {
     durationS: number,
     signal?: AbortSignal,
   ): Promise<TerminalSend> {
+    if (signal?.aborted) return { output: "", alive: this.alive, cancelled: true };
+
     const proc = this.ensure();
-    await this.ready;
-    if (keystrokes !== "") proc.stdin?.write(encodeKeystrokes(keystrokes));
-
-    const wait = Math.min(Math.max(durationS, 0), 60) * 1000;
-    await new Promise<void>((r) => {
-      const timer = setTimeout(done, wait);
-      const onAbort = () => done();
-      function done(): void {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        r();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopWaiting: () => void = () => {};
+    const cancelled = new Promise<void>((resolve) => { stopWaiting = resolve; });
+    const onAbort = () => {
+      // stdin is a pipe. To stop the command and its children, terminate the
+      // shell's process group. A later call creates a fresh session.
+      if (this.proc === proc) this.close();
+      stopWaiting();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      await Promise.race([this.ready, cancelled]);
+      if (!signal?.aborted && this.proc === proc && !this.exited) {
+        if (keystrokes !== "") proc.stdin?.write(encodeKeystrokes(keystrokes));
+        const wait = Math.min(Math.max(durationS, 0), 60) * 1000;
+        const elapsed = new Promise<void>((resolve) => { timer = setTimeout(resolve, wait); });
+        await Promise.race([elapsed, cancelled]);
       }
-      if (signal?.aborted) done();
-      else signal?.addEventListener("abort", onAbort, { once: true });
-    });
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
 
+    if (signal?.aborted) return { output: "", alive: false, cancelled: true };
+    if (this.proc !== proc) return { output: "", alive: false };
     const output = this.buffer.slice(this.cursor);
     this.cursor = this.buffer.length;
     return {
@@ -276,6 +295,9 @@ export class PersistentShell {
 
   close(): void {
     const pid = this.proc?.pid;
+    this.proc = null;
+    this.ready = null;
+    this.exited = true;
     if (pid !== undefined) {
       // The group, not the leader: a shell that started a build leaves the
       // build running if only the shell is signalled.
@@ -289,8 +311,6 @@ export class PersistentShell {
         }
       }
     }
-    this.proc = null;
-    this.exited = true;
   }
 }
 
@@ -551,6 +571,12 @@ export class ToolExecutor implements Executor {
 
       case "term": {
         const r = await this.shell.send(str(args, "keystrokes"), num(args, "duration_s") ?? 1, signal);
+        if (r.cancelled) {
+          return {
+            ok: false,
+            output: "Terminal call cancelled. The next `term` call will start a fresh shell.",
+          };
+        }
         if (!r.alive) {
           // Saying so beats returning empty output that reads as "nothing
           // happened yet" for the rest of the session.
