@@ -65,6 +65,17 @@ describe("tool validator", () => {
     expect(errors("term", { keystrokes: "ls\n" })).toContain("duration_s: required");
   });
 
+  it("rejects decoded \\b and \\f only where they cannot be meant", () => {
+    expect(errors("bash", { command: "grep -P '\bfoo\b' src" })).toContain("U+0008");
+    expect(errors("bash", { command: "sed -n '/\foo/p' x" })).toContain("U+000C");
+    expect(errors("apply_patch", { patch: "+x = re.compile('\bid')\n" })).toContain("U+0008");
+    // A page break in patch context, and real control keys or file bytes, are
+    // legitimate and must not be refused.
+    expect(v.validate("apply_patch", { patch: "--- a/x.c\n+++ b/x.c\n@@ -1,2 +1,2 @@\n \f\n-a\n+b\n" }).ok).toBe(true);
+    expect(v.validate("term", { keystrokes: "abc\b\b\f", duration_s: 0.1 }).ok).toBe(true);
+    expect(v.validate("write", { path: "x.c", content: "a\f\nb\bc" }).ok).toBe(true);
+  });
+
   it("reports every problem at once rather than the first", () => {
     const r = v.validate("bash", { timeout_s: "x", sudo: 1 });
     expect(r.ok).toBe(false);

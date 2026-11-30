@@ -349,6 +349,38 @@ describe("the action gate", () => {
     expect(calls).toEqual([]);
   });
 
+  it("refuses a command whose single-backslash \\b decoded to a backspace", async () => {
+    // `\b` is a valid JSON escape, so the strict parse succeeds and the call
+    // arrives unrepaired with U+0008 where the model meant a word boundary.
+    const { calls, executor } = spy();
+    const { emit } = collect();
+    const transport = new ScriptedTransport([
+      raw(String.raw`</think><tool_call>{"name":"bash","arguments":{"command":"grep -rnP \bfoo\b src"}}</tool_call>`),
+      doneBody("d"),
+      doneBody("d", { confirm: true }),
+    ]);
+    await runLoop({ ...base, transport, executor, emit });
+    expect(calls).toEqual([]);
+    const refusal = String(transport.seen[1]!.messages.at(-1)!.content);
+    expect(refusal).toContain("None of the actions");
+    expect(refusal).toContain("arguments.command: contains U+0008");
+    expect(refusal).toContain("must be doubled");
+  });
+
+  it("runs a command whose \\b was escaped correctly", async () => {
+    const { executor } = spy();
+    const commands: unknown[] = [];
+    const recording: Executor = { run: async (c) => (commands.push(c.arguments["command"]), executor.run(c)) };
+    const { emit } = collect();
+    const transport = new ScriptedTransport([
+      raw(String.raw`</think><tool_call>{"name":"bash","arguments":{"command":"grep -rnP \\bfoo\\b src"}}</tool_call>`),
+      doneBody("d"),
+      doneBody("d", { confirm: true }),
+    ]);
+    await runLoop({ ...base, transport, executor: recording, emit });
+    expect(commands).toEqual([String.raw`grep -rnP \bfoo\b src`]);
+  });
+
   it("runs a re-emitted call exactly once after a refusal", async () => {
     const { calls, executor } = spy();
     const { emit } = collect();
