@@ -756,6 +756,26 @@ globalThis.Date = class extends Date {
     expect(server.bodies).toHaveLength(0);
   }, 30_000);
 
+  it("refuses a write in print mode under the default ask policy, without creating the file", async () => {
+    server = new MockServer((turn) => turn === 1
+      ? toolCall("write", { path: "ask-marker.txt", content: "APPROVAL_TEST" })
+      : "</think>Finished without the write.");
+    await server.start();
+    const result = await runCli(["write the marker", "--print", "--max-turns", "3", "--endpoint", server.endpoint, "--no-hero"], dir);
+    expect(result.stderr).toContain("refused write");
+    expect(existsSync(join(dir, "ask-marker.txt"))).toBe(false);
+  }, 30_000);
+
+  it("writes in print mode under an explicit auto policy", async () => {
+    server = new MockServer((turn) => turn === 1
+      ? toolCall("write", { path: "auto-marker.txt", content: "AUTO_TEST" })
+      : "</think>Finished with the write.");
+    await server.start();
+    const result = await runCli(["write the marker", "--print", "--permissions", "auto", "--max-turns", "3", "--endpoint", server.endpoint, "--no-hero"], dir);
+    expect(result.stderr).not.toContain("refused");
+    expect(readFileSync(join(dir, "auto-marker.txt"), "utf8")).toBe("AUTO_TEST");
+  }, 30_000);
+
   it("refuses uncertain writes before contacting the model, including old false flags", async () => {
     server = new MockServer((turn) => turn === 1
       ? toolCall("write", { path: "write-marker.txt", content: "written once" })

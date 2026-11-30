@@ -78,6 +78,7 @@ import { commandOnPath, ranFromNpx } from "./install.js";
 import { loginLines, normaliseKeyInput, readSecret, verifyApiKey } from "./login.js";
 import { doctor, formatChecks, worstState } from "./doctor.js";
 import { ToolExecutor } from "./executor.js";
+import { askForApproval } from "./approval.js";
 import { policyForAgent } from "./policy.js";
 import { buildAgentPrompt, buildSystemPrompt } from "./prompt.js";
 import { loadMcpConfig, listMcpPresets, McpSession, McpAuthBroker, resolveServerConfig } from "@motifcode/mcp";
@@ -1161,6 +1162,16 @@ async function main(): Promise<number> {
     });
   };
 
+  // `ask` asks the person on the terminal when there is one, and refuses the
+  // call otherwise (piped or closed input). Missing input never means consent.
+  const approval = permissions === "ask"
+    ? (call: { name: string }): Promise<"allow" | "deny"> => askForApproval(call, {
+      input: process.stdin,
+      output: process.stderr,
+      interactive: Boolean(process.stdin.isTTY && process.stderr.isTTY),
+    })
+    : undefined;
+
   if (printOnly) {
     // The conversational contract without the conversation: a reply ends
     // the task and is written to stdout, nothing else is. For pipes.
@@ -1172,6 +1183,7 @@ async function main(): Promise<number> {
       policy: policyForAgent({ root: cwd, tools: activeToolNames, readOnly: false }),
       timeoutMs: bashTimeout * 1000,
       callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: "root", signal, observe }),
+      ...(approval ? { confirm: approval } : {}),
     });
     try {
       const result = await runLoop({
@@ -1234,6 +1246,7 @@ async function main(): Promise<number> {
     policy: policyForAgent({ root: cwd, tools: activeToolNames, readOnly: false }),
     timeoutMs: bashTimeout * 1000,
     callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: "root", signal, observe }),
+    ...(approval ? { confirm: approval } : {}),
     onHook: (event, label, ok) => emit({ type: "hook", event, label, ok }),
     runAgent: async (name, prompt) => {
       const def = agents.get(name);
@@ -1264,6 +1277,7 @@ async function main(): Promise<number> {
           skills,
           timeoutMs: bashTimeout * 1000,
           callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: childScope.scopeId, signal, observe }),
+          ...(approval ? { confirm: approval } : {}),
           policy: policyForAgent({
             root: cwd,
             tools: CORE_TOOL_NAMES.slice(0, def.toolCount),
