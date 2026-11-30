@@ -586,6 +586,79 @@ describe("repair turn", () => {
   });
 });
 
+describe("a lifecycle callback that throws", () => {
+  // `SessionStart` and `SessionEnd` are fired and forgotten, so a rejection
+  // from either had no handler. Node ends the process on an unhandled
+  // rejection, which in the CLI meant a `SessionEnd` hook that moved the
+  // session journal killed the interactive session after it had finished.
+  // The listener sees what Node would; one `setImmediate` turn is after
+  // Node's own unhandled-rejection pass over the microtasks the loop queued.
+  async function unhandledDuring(run: () => Promise<void>): Promise<unknown[]> {
+    const seen: unknown[] = [];
+    const listener = (reason: unknown) => seen.push(reason);
+    process.on("unhandledRejection", listener);
+    try {
+      await run();
+      await new Promise((r) => setImmediate(r));
+    } finally {
+      process.off("unhandledRejection", listener);
+    }
+    return seen;
+  }
+
+  it("reports the failure and leaves nothing unhandled", async () => {
+    const { events, emit } = collect();
+    const transport = new ScriptedTransport([doneBody("d"), doneBody("d", { confirm: true })]);
+    let reason: string | undefined;
+    const unhandled = await unhandledDuring(async () => {
+      const r = await runLoop({
+        ...base,
+        transport,
+        executor: okExecutor,
+        emit,
+        lifecycle: async (event) => {
+          throw new Error(`ENOENT: ${event} journal moved`);
+        },
+      });
+      reason = r.reason;
+    });
+    expect(unhandled).toEqual([]);
+    expect(reason).toBe("done");
+    const warns = (kinds(events, "notice") as Extract<LoopEvent, { type: "notice" }>[])
+      .filter((n) => n.level === "warn")
+      .map((n) => n.text);
+    expect(warns).toContain("lifecycle SessionStart failed: ENOENT: SessionStart journal moved");
+    expect(warns).toContain("lifecycle SessionEnd failed: ENOENT: SessionEnd journal moved");
+  });
+
+  it("does not end a session from an awaited event", async () => {
+    // `OnRepair` is awaited, so a throw there rejected `runLoop` itself: a
+    // broken hook ended a session the repair turn was about to recover.
+    const { events, emit } = collect();
+    const transport = new ScriptedTransport([
+      toolCallBody("bash", { command: "cat missing" }),
+      doneBody("d"),
+      doneBody("d", { confirm: true }),
+    ]);
+    let calls = 0;
+    const executor: Executor = {
+      run: async () => (++calls === 1 ? { ok: false, output: "no such file" } : { ok: true, output: "ok" }),
+    };
+    const r = await runLoop({
+      ...base,
+      transport,
+      executor,
+      emit,
+      lifecycle: async (event) => {
+        if (event === "OnRepair") throw new Error("hook exploded");
+      },
+    });
+    expect(r.reason).toBe("done");
+    const notices = kinds(events, "notice") as Extract<LoopEvent, { type: "notice" }>[];
+    expect(notices.some((n) => n.level === "warn" && n.text === "lifecycle OnRepair failed: hook exploded")).toBe(true);
+  });
+});
+
 describe("loop detection", () => {
   it("stops when the same action repeats with the same result", async () => {
     // Motif's chat teacher was trained against repetition as an explicit

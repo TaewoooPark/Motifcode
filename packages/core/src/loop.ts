@@ -378,14 +378,34 @@ export async function runLoop(opts: LoopOptions): Promise<LoopResult> {
   // where the bad call gets in.
   const validator = new ToolValidator(tools);
 
+  // A failing observer is reported, never rethrown. `SessionStart` and
+  // `SessionEnd` are fired and forgotten, so a rejection here had no handler
+  // and Node ended the process: a `SessionEnd` hook that moved the session
+  // journal made the CLI's own `hook` event write fail with ENOENT, after the
+  // session had already finished. The awaited events are no different in
+  // kind; a hook that breaks on `OnRepair` would otherwise end a session the
+  // model was about to recover. The warning goes through `emit`, which may be
+  // the very thing that failed, so its own failure is dropped too.
   const lifecycle = async (event: LifecycleEvent, detail?: string): Promise<void> => {
     if (!opts.lifecycle) return;
-    await opts.lifecycle(event, {
-      scopeId,
-      turn,
-      channel,
-      ...(detail !== undefined ? { detail } : {}),
-    });
+    try {
+      await opts.lifecycle(event, {
+        scopeId,
+        turn,
+        channel,
+        ...(detail !== undefined ? { detail } : {}),
+      });
+    } catch (err) {
+      try {
+        emit({
+          type: "notice",
+          level: "warn",
+          text: `lifecycle ${event} failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      } catch {
+        // Nowhere left to report it.
+      }
+    }
   };
 
   const toolNames = tools.map((t) => ("function" in t && t.function ? t.function.name : ""));
