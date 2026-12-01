@@ -10,7 +10,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   FORBIDDEN_ENV_PREFIXES,
   approve,
@@ -133,6 +133,103 @@ describe("hooks do not inherit the environment", () => {
     expect(env["MOTIF_TOOL"]).toBe("bash");
   });
 });
+
+/* ------------------------------------------------------------------ */
+
+describe.skipIf(process.platform === "win32")("commands the agent runs do not inherit credentials", () => {
+  // Fake values only. Each of these stood in the environment of every `bash`,
+  // `term` and `git apply` the model ran, and `env` printed it into the tool
+  // result, the next request and the journal.
+  const planted = {
+    GITHUB_TOKEN: "FAKE-GH-TOKEN-0001",
+    AWS_SECRET_ACCESS_KEY: "FAKE-AWS-SECRET-0002",
+    MY_DB_PASSWORD: "FAKE-DB-PASSWORD-0003",
+    NPM_TOKEN: "FAKE-NPM-TOKEN-0004",
+  };
+  const fakeValues = Object.values(planted);
+
+  beforeEach(() => {
+    for (const [name, value] of Object.entries(planted)) vi.stubEnv(name, value);
+    // An interactive `term` reads the startup files under HOME; an empty one
+    // keeps a developer's own rc files out of what is being measured.
+    vi.stubEnv("HOME", workspace());
+    vi.stubEnv("SHELL", "/bin/bash");
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    setSandbox(undefined);
+  });
+
+  const expectScrubbed = (output: string): void => {
+    for (const value of fakeValues) expect(output, value).not.toContain(value);
+    expect(output).toContain(`PATH=${process.env["PATH"]}`);
+    expect(output).toContain(`HOME=${process.env["HOME"]}`);
+  };
+
+  it("keeps them out of `bash`", async () => {
+    const ex = new ToolExecutor({ cwd: workspace() });
+    const r = await ex.run(call("bash", { command: "env" }));
+    ex.close();
+    expect(r.ok).toBe(true);
+    expectScrubbed(r.output);
+  }, 20_000);
+
+  it("keeps them out of a sandboxed `bash`", async () => {
+    // The read-only path hands the command to a wrapper; the environment has
+    // to reach the wrapper the same way.
+    setSandbox({ kind: "bubblewrap", wrap: (command) => ["/bin/sh", "-c", command] });
+    const dir = workspace();
+    const ex = new ToolExecutor({
+      cwd: dir,
+      policy: policyForAgent({ root: dir, tools: ["done", "bash", "read"], readOnly: true }),
+    });
+    const r = await ex.run(call("bash", { command: "env" }));
+    ex.close();
+    expect(r.ok).toBe(true);
+    expectScrubbed(r.output);
+  }, 20_000);
+
+  it("keeps them out of `term`", async () => {
+    const ex = new ToolExecutor({ cwd: workspace() });
+    const r = await ex.run(call("term", { keystrokes: "env\n", duration_s: 1 }));
+    ex.close();
+    expectScrubbed(r.output);
+  }, 20_000);
+
+  it("keeps them out of the program that applies a patch", async () => {
+    // Applying a patch runs nothing of the repository's, so a stand-in early
+    // on PATH is what can show the environment the applier was started with.
+    const dir = workspace();
+    const bin = workspace();
+    const dump = join(dir, "applier-env.txt");
+    writeFileSync(join(bin, "git"), `#!/bin/sh\nenv > ${JSON.stringify(dump)}\ncat > /dev/null\n`, { mode: 0o755 });
+    vi.stubEnv("PATH", `${bin}:${process.env["PATH"]}`);
+    const ex = new ToolExecutor({ cwd: dir });
+    const r = await ex.run(call("apply_patch", { patch: "--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+x\n" }));
+    ex.close();
+    expect(r.ok).toBe(true);
+    const seen = readFileSync(dump, "utf8");
+    expectScrubbed(seen);
+    expect(seen).toContain("LC_ALL=C");
+  }, 20_000);
+
+  it("lets through only what MOTIF_SHELL_PASS_ENV names", async () => {
+    vi.stubEnv("MOTIF_SHELL_PASS_ENV", "GITHUB_TOKEN, NPM_TOKEN");
+    vi.stubEnv("OPENROUTER_API_KEY", "FAKE-MODEL-KEY-0005");
+    const ex = new ToolExecutor({ cwd: workspace() });
+    const bash = await ex.run(call("bash", { command: "env" }));
+    const term = await ex.run(call("term", { keystrokes: "env\n", duration_s: 1 }));
+    ex.close();
+    for (const output of [bash.output, term.output]) {
+      expect(output).toContain("GITHUB_TOKEN=FAKE-GH-TOKEN-0001");
+      expect(output).toContain("NPM_TOKEN=FAKE-NPM-TOKEN-0004");
+      expect(output).not.toContain("FAKE-AWS-SECRET-0002");
+      expect(output).not.toContain("FAKE-DB-PASSWORD-0003");
+      expect(output).not.toContain("FAKE-MODEL-KEY-0005");
+    }
+  }, 20_000);
+});
+
 
 /* ------------------------------------------------------------------ */
 

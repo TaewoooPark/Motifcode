@@ -19,7 +19,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import type { Executor, ToolResult, ToolInvocation } from "@motifcode/core";
+import { toolEnvironment, type Executor, type ToolResult, type ToolInvocation } from "@motifcode/core";
 import { runHooks, runShell, wasBlocked, type HookConfig, type HookEvent } from "@motifcode/hooks";
 import type { SkillRegistry } from "@motifcode/skills";
 import { approve, fullPolicy, type ExecutionPolicy } from "./policy.js";
@@ -170,7 +170,7 @@ export class PersistentShell {
     if (this.proc !== null && !this.exited) return this.proc;
     const proc = spawn(process.env["SHELL"] ?? "/bin/bash", ["-i"], {
       cwd: this.cwd,
-      env: { ...process.env, PS1: "", TERM: "dumb" },
+      env: { ...toolEnvironment(process.env), PS1: "", TERM: "dumb" },
       stdio: ["pipe", "pipe", "pipe"],
       detached: true,
     });
@@ -343,8 +343,12 @@ async function runBash(
     command = wrapped[0]!;
   }
 
+  // Without `env` the command inherits this process's environment whole,
+  // credentials and all; see `toolEnvironment`. A sandbox wrapper passes the
+  // environment it is given on to the command it runs.
   const r = await runShell(command, {
     cwd,
+    env: toolEnvironment(process.env),
     timeoutMs,
     ...(argv ? { argv } : {}),
     ...(signal ? { signal } : {}),
@@ -626,7 +630,7 @@ export class ToolExecutor implements Executor {
           argv: ["apply", "--whitespace=nowarn", "--recount", "-"],
           cwd,
           stdin: patch.endsWith("\n") ? patch : `${patch}\n`,
-          env: { ...process.env, LC_ALL: "C", LANG: "C" },
+          env: { ...toolEnvironment(process.env), LC_ALL: "C", LANG: "C" },
           timeoutMs: this.timeoutMs,
           ...(signal ? { signal } : {}),
         });

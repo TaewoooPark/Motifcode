@@ -42,6 +42,7 @@ import {
   runLoop,
   saveApiKey,
   summarizeTranscript,
+  toolEnvironment,
   type ChannelPolicy,
   type LoopEvent,
   type LoopResult,
@@ -1384,7 +1385,9 @@ export class Chat {
     this.screen.append({ kind: "tool", id, name: "bash", args: { command }, repaired: false, hooks: [] });
     let r;
     try {
-      r = await runShell(command, { cwd: this.settings.cwd, timeoutMs: 120_000, outputCap: 20_000 });
+      // The output goes to the model and into the journal, as a `bash` result
+      // does, so the command gets the environment `bash` gets.
+      r = await runShell(command, { cwd: this.settings.cwd, env: toolEnvironment(process.env), timeoutMs: 120_000, outputCap: 20_000 });
     } finally {
       this.shellBusy = false;
     }

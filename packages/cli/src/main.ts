@@ -464,7 +464,9 @@ Connection
   OpenRouter uses OPENROUTER_API_KEY, Infron uses MOTIF_API_KEY and
   Morphfactory uses MOTIF_MORPHFACTORY_API_KEY. Keys, MOTIF_ENDPOINT and
   MOTIF_MODEL are read from the environment, then ./.env, then ~/.motif/.env.
-  Provider keys are withheld from every command the agent runs.
+  Provider keys are withheld from every command the agent runs, and so are
+  variables named like credentials (GITHUB_TOKEN, AWS_SECRET_ACCESS_KEY, ...);
+  MOTIF_SHELL_PASS_ENV=GITHUB_TOKEN,NPM_TOKEN lets the named ones through.
 
 The .motif directory
   ~/.motif/settings.json    your defaults: model, channel, budgets, theme, thinking, compactAt

@@ -410,6 +410,11 @@ OpenRouter에는 별도의 스트림 처리, 네이티브 도구 호출과 결�
 `MOTIF_ENDPOINT`로 지정하며 `--env-file <경로>`는 해당 파일을 먼저 읽습니다.
 기존에 Infron 또는 Morphfactory 키 하나만 설정해 사용했다면 해당 서비스 연결을 유지합니다.
 CLI는 모델 키를 자식 프로세스 환경에서 제거합니다.
+에이전트가 실행하는 명령(`bash`, `term`, `apply_patch`)과 `!명령`은 이름이 자격 증명처럼 보이는 변수
+(`TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, `ACCESS_KEY` 등을 포함하는 이름, 예: `GITHUB_TOKEN`,
+`AWS_SECRET_ACCESS_KEY`)도 받지 않습니다. 나머지 변수는 `SSH_AUTH_SOCK`을 포함해 그대로 전달됩니다.
+`gh`나 `npm publish`처럼 특정 변수가 필요하면 환경 변수로 이름을 지정하세요:
+`MOTIF_SHELL_PASS_ENV=GITHUB_TOKEN,NPM_TOKEN motif`. 모델 키는 지정해도 전달되지 않습니다.
 
 ---
 

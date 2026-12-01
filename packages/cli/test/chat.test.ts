@@ -804,6 +804,28 @@ describe("interactive session", () => {
     expect(String(t.seen[0]!.messages[1]!.content)).toContain("hello-from-shell");
   });
 
+  it("runs !commands without the credentials in the harness's environment", async () => {
+    // What `!` prints goes to the model and into the journal, as `bash` does.
+    vi.stubEnv("GITHUB_TOKEN", "FAKE-GH-TOKEN-0001");
+    vi.stubEnv("MY_DB_PASSWORD", "FAKE-DB-PASSWORD-0003");
+    try {
+      const t = new GateTransport([...reply("noted")]);
+      const s = session(t);
+      open.push(s);
+      s.type("!echo \"seen:$HOME:$GITHUB_TOKEN:$MY_DB_PASSWORD\"\r");
+      // The result line: the head line is painted before the command runs.
+      await vi.waitFor(() => expect(s.screen()).toContain("⎿  seen:"));
+      s.type("go\r");
+      await vi.waitFor(() => expect(s.chat.tasksCompleted).toBe(1));
+      const sent = String(t.seen[0]!.messages[1]!.content);
+      expect(sent).toContain(`seen:${process.env["HOME"]}:`);
+      expect(sent).not.toContain("FAKE-GH-TOKEN-0001");
+      expect(sent).not.toContain("FAKE-DB-PASSWORD-0003");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("appends #notes to the project notes, which the next task reads", async () => {
     const t = new GateTransport([...reply("ok")]);
     const s = session(t);
