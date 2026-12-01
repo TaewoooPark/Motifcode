@@ -629,6 +629,27 @@ describe("loop detection", () => {
     expect([1, 2, 3, 4, 5].map((i) => stalled.observe(sig(`try ${i}`), "no such file").tripped))
       .toEqual([false, false, false, false, true]);
   });
+
+  it("does not count different successful calls with the same acknowledgement as a stall", () => {
+    const patch = (i: number) => LoopGuard.signature([{ name: "apply_patch", arguments: { patch: `f${i}` } }]);
+    const working = new LoopGuard();
+    expect([1, 2, 3, 4, 5, 6].some((i) => working.observe(patch(i), "applied", true).tripped)).toBe(false);
+    // The same successful call with the same output is still a repeat.
+    const repeating = new LoopGuard();
+    expect([1, 2, 3].map(() => repeating.observe(patch(1), "applied", true).tripped)).toEqual([false, false, true]);
+  });
+
+  it("finishes six successive edits that each answer the same way", async () => {
+    const { events, emit } = collect();
+    const edits = [1, 2, 3, 4, 5, 6].map((i) => toolCallBody("apply_patch", { patch: `edit f${i}` }));
+    const transport = new ScriptedTransport([...edits, doneBody("edited six files"), doneBody("edited six files", { confirm: true })]);
+    let calls = 0;
+    const executor: Executor = { run: async () => (calls++, { ok: true, output: "applied" }) };
+    const r = await runLoop({ ...base, transport, executor, emit });
+    expect(r.reason).toBe("done");
+    expect(calls).toBe(6);
+    expect(kinds(events, "loop_detected")).toHaveLength(0);
+  });
 });
 
 describe("server death", () => {

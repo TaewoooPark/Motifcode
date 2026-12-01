@@ -181,7 +181,18 @@ export class LoopGuard {
     return actions.map((a) => `${a.name}(${JSON.stringify(a.arguments)})`).join("|");
   }
 
-  observe(signature: string, output: string): LoopVerdict {
+  /**
+   * `succeeded` is whether every call in the turn reported success.
+   *
+   * A stall is different calls meeting the same wall: `try 1`, `try 2`,
+   * `try 3`, each answered "no such file". Different calls that each succeed
+   * with the same short acknowledgement are the opposite — six files patched
+   * in turn all answer "applied", six `mkdir`s all answer nothing — and
+   * counting those ended sessions part-way through work that was going fine.
+   * Identical calls with identical output are still caught by `repeats`,
+   * succeeding or not.
+   */
+  observe(signature: string, output: string, succeeded = false): LoopVerdict {
     // A repeat needs the same result as well as the same call. A resumable job
     // or a poll is driven by repeating one command whose output moves on; that
     // is progress, and stopping it ended long sessions that still had work to do.
@@ -192,7 +203,7 @@ export class LoopGuard {
       this.repeats = 1;
     }
 
-    if (sameOutput && output !== "") this.stalls++;
+    if (sameOutput && output !== "" && !succeeded) this.stalls++;
     else {
       this.lastOutput = output;
       this.stalls = 0;
