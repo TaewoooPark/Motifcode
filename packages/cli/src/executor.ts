@@ -358,6 +358,7 @@ async function runBash(
   // when it printed nothing. The model reads this text, not `ok`: a script
   // that printed "All checks passed" and then exited 3 was summarised as a
   // pass, and a segfault arrived as "(exit null)".
+  if (r.code === null && r.signal === null) return { ok: false, output: r.output.trim() || "Failed to start the command." };
   const status = r.signal ? `(killed by ${r.signal})` : `(exit ${r.code})`;
   return { ok: false, output: `${r.output.trim()}\n${status}`.trim() };
 }

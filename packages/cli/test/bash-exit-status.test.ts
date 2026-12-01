@@ -7,7 +7,7 @@
  * "(exit null)".
  */
 
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -26,5 +26,19 @@ describe("bash exit status", () => {
     expect(await ex.run(call({ command: "kill -SEGV $$" }))).toEqual({ ok: false, output: "(killed by SIGSEGV)" });
     expect(await ex.run(call({ command: "echo fine" }))).toEqual({ ok: true, output: "fine" });
     ex.close();
+  });
+
+  it("keeps the spawn diagnostic when the working directory disappears", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "motif-bash-spawn-"));
+    const ex = new ToolExecutor({ cwd });
+    rmSync(cwd, { recursive: true });
+    try {
+      const result = await ex.run(call({ command: "echo ok" }));
+      expect(result.ok).toBe(false);
+      expect(result.output).toContain("ENOENT");
+      expect(result.output).not.toContain("(exit null)");
+    } finally {
+      ex.close();
+    }
   });
 });
