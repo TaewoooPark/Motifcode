@@ -268,8 +268,17 @@ export function clampOutput(text: string, maxBytes = MAX_TOOL_OUTPUT): string {
   if (bytes <= maxBytes) return text;
   const half = Math.floor(maxBytes / 2);
   const buf = Buffer.from(text, "utf8");
-  const head = buf.subarray(0, half).toString("utf8");
-  const tail = buf.subarray(bytes - half).toString("utf8");
+  // Cut on character boundaries. A byte offset lands inside a multi-byte
+  // character as often as not, and decoding half a character gives U+FFFD —
+  // on Korean output, at both ends of the omission mark. Continuation bytes
+  // are 0b10xxxxxx: move the head's end back and the tail's start forward
+  // past them.
+  let headEnd = half;
+  while (headEnd > 0 && (buf[headEnd]! & 0xc0) === 0x80) headEnd--;
+  let tailStart = bytes - half;
+  while (tailStart < bytes && (buf[tailStart]! & 0xc0) === 0x80) tailStart++;
+  const head = buf.subarray(0, headEnd).toString("utf8");
+  const tail = buf.subarray(tailStart).toString("utf8");
   const omitted = bytes - Buffer.byteLength(head) - Buffer.byteLength(tail);
   return `${head}\n… ${omitted} bytes omitted …\n${tail}`;
 }

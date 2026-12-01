@@ -815,6 +815,19 @@ describe("output clamping", () => {
   it("leaves short output alone", () => {
     expect(clampOutput("short", 1000)).toBe("short");
   });
+
+  it("cuts multi-byte text on character boundaries", () => {
+    // Three bytes per syllable, so a byte midpoint falls inside one two times
+    // in three; decoding half of it put U+FFFD on both sides of the mark.
+    for (const lead of ["", "a", "ab"]) {
+      const text = lead + "가".repeat(4000);
+      const out = clampOutput(text, 1000);
+      expect(out).not.toContain("\uFFFD");
+      const [head, tail] = out.split(/\n… \d+ bytes omitted …\n/);
+      const omitted = Number(/… (\d+) bytes omitted …/.exec(out)![1]);
+      expect(Buffer.byteLength(head!) + Buffer.byteLength(tail!) + omitted).toBe(Buffer.byteLength(text));
+    }
+  });
 });
 
 describe("history on the native channel", () => {

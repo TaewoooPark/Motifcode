@@ -133,4 +133,17 @@ describe("process groups", () => {
     expect(r.timedOut).toBe(true);
     expect(r.output).toContain("before");
   }, 8000);
+
+  it("keeps multi-byte characters whole across pipe chunks", async () => {
+    // 180 KB of Hangul arrives in several pipe reads, and a read boundary
+    // falls inside a three-byte syllable unless the prefix happens to align.
+    for (const lead of ["a", "ab"]) {
+      const r = await runShell(process.execPath, {
+        argv: ["-e", `process.stdout.write(${JSON.stringify(lead)} + "가".repeat(60000))`],
+        timeoutMs: 10_000,
+      });
+      expect(r.output).not.toContain("\uFFFD");
+      expect(r.output).toBe(lead + "가".repeat(60000));
+    }
+  }, 20_000);
 });

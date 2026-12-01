@@ -178,9 +178,9 @@ export class PersistentShell {
     this.cursor = 0;
     this.exited = false;
     this.exitCode = undefined;
-    const capture = (c: Buffer) => {
+    const capture = (text: string) => {
       if (this.proc !== proc) return;
-      this.buffer += c.toString();
+      this.buffer += text;
       // Trim from the front, and move the cursor with it, so a long-running
       // session cannot grow without bound and cannot lose its place either.
       if (this.buffer.length > 400_000) {
@@ -189,8 +189,8 @@ export class PersistentShell {
         this.cursor = Math.max(0, this.cursor - drop);
       }
     };
-    proc.stdout?.on("data", capture);
-    proc.stderr?.on("data", capture);
+    proc.stdout?.setEncoding("utf8").on("data", capture);
+    proc.stderr?.setEncoding("utf8").on("data", capture);
     proc.stdin?.on("error", () => {
       if (this.proc === proc) this.close();
     });

@@ -114,4 +114,35 @@ describe.skipIf(process.platform === "win32")("PersistentShell cancellation", ()
       executor.close();
     }
   });
+
+  it("keeps multi-byte characters whole across pipe reads", { timeout: 15_000 }, async () => {
+    const shell = new PersistentShell(dir);
+    try {
+      const lead = "a";
+      const syllables = 60_000;
+      const result = await shell.send(
+        `${JSON.stringify(process.execPath)} -e 'process.stdout.write("${lead}" + String.fromCodePoint(0xac00).repeat(${syllables}) + "\\n")'\n`,
+        3,
+      );
+      expect(result.output).not.toContain("\uFFFD");
+      expect(result.output).toContain(lead + "가".repeat(syllables));
+    } finally {
+      shell.close();
+    }
+  });
+});
+
+it.skipIf(process.platform === "win32")("flushes a trailing incomplete UTF-8 sequence when the terminal exits", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "motif-shell-utf8-"));
+  const shell = new PersistentShell(dir);
+  try {
+    const result = await shell.send(
+      `exec ${JSON.stringify(process.execPath)} -e 'process.stdout.write(Buffer.from([0x61, 0xe2]))'\n`,
+      0.5,
+    );
+    expect(result.output).toContain("a\uFFFD");
+  } finally {
+    shell.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
