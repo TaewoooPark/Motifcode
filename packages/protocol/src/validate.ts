@@ -119,19 +119,16 @@ function checkPrimitive(schema: JsonSchema, value: unknown, path: string): Valid
  *     overstruck nroff output), and a mistake there lands in a file the model
  *     reads back, not in a command that has already run.
  */
-const DECODED_ESCAPES: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
-  bash: { command: ["\b", "\f"] },
-  apply_patch: { patch: ["\b"] },
-};
-
 const ESCAPE_HINT: Readonly<Record<string, string>> = {
   "\b": "U+0008 (backspace), which is what JSON decodes `\\b` to",
   "\f": "U+000C (form feed), which is what JSON decodes `\\f` to",
 };
 
 function checkDecodedEscapes(tool: string, key: string, value: string, path: string): ValidationError[] {
-  const banned = DECODED_ESCAPES[tool]?.[key];
-  if (!banned) return [];
+  const checkCommand = tool === "bash" && key === "command";
+  const checkPatch = tool === "apply_patch" && key === "patch";
+  if (!checkCommand && !checkPatch) return [];
+  const banned = checkCommand ? ["\b", "\f"] : ["\b"];
   return banned
     .filter((ch) => value.includes(ch))
     .map((ch) => ({

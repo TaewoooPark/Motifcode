@@ -76,6 +76,14 @@ describe("tool validator", () => {
     expect(v.validate("write", { path: "x.c", content: "a\f\nb\bc" }).ok).toBe(true);
   });
 
+  it("accepts ordinary string arguments of registered extension tools", () => {
+    const custom = new ToolValidator([{
+      type: "function",
+      function: { name: "constructor", parameters: { type: "object", properties: { name: { type: "string" } } } },
+    }]);
+    expect(custom.validate("constructor", { name: "example" }).ok).toBe(true);
+  });
+
   it("reports every problem at once rather than the first", () => {
     const r = v.validate("bash", { timeout_s: "x", sudo: 1 });
     expect(r.ok).toBe(false);
