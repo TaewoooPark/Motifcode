@@ -94,6 +94,51 @@ function checkPrimitive(schema: JsonSchema, value: unknown, path: string): Valid
   return errors;
 }
 
+/**
+ * Control characters that, in these arguments, mean a backslash went missing.
+ *
+ * Motif writes shell and regex text into JSON strings and often forgets to
+ * double the backslash. Most of those mistakes are invalid JSON escapes (`\s`,
+ * `\$`) and the repair ladder keeps them as written. Two are not: `\b` and `\f`
+ * are valid JSON escapes, so `grep -P "\bfoo\b"` with one backslash parses
+ * strictly, decodes to U+0008 around `foo`, and runs as `repaired: false`: a
+ * different regex nobody asked for, with nothing to say the call was touched.
+ * In `\bimport\s+\{` the same string comes back half preserved and half
+ * decoded. The parser cannot tell this from a deliberate `\b`; only the
+ * argument's meaning can, which is why the check lives here and not in it.
+ *
+ * Scoped to arguments where the byte has no honest reading:
+ *   - `bash.command` refuses both. A command line that needs a backspace or a
+ *     form feed writes it as `printf '\b'`, which in JSON is `\\b`.
+ *   - `apply_patch.patch` refuses only U+0008. A form feed on its own line is
+ *     an ordinary page break in GNU and Python sources, and a correct patch
+ *     against such a file has to carry it in its context lines.
+ *   - `term.keystrokes` is left alone. It is sent verbatim to interactive
+ *     programs, where backspace and Ctrl-L are real keys.
+ *   - `write.content` is left alone. A file may hold either byte (page breaks,
+ *     overstruck nroff output), and a mistake there lands in a file the model
+ *     reads back, not in a command that has already run.
+ */
+const ESCAPE_HINT: Readonly<Record<string, string>> = {
+  "\b": "U+0008 (backspace), which is what JSON decodes `\\b` to",
+  "\f": "U+000C (form feed), which is what JSON decodes `\\f` to",
+};
+
+function checkDecodedEscapes(tool: string, key: string, value: string, path: string): ValidationError[] {
+  const checkCommand = tool === "bash" && key === "command";
+  const checkPatch = tool === "apply_patch" && key === "patch";
+  if (!checkCommand && !checkPatch) return [];
+  const banned = checkCommand ? ["\b", "\f"] : ["\b"];
+  return banned
+    .filter((ch) => value.includes(ch))
+    .map((ch) => ({
+      path,
+      message:
+        `contains ${ESCAPE_HINT[ch]}. A backslash meant for the shell or a regex ` +
+        "(a `\\b` word boundary, say) must be doubled inside the JSON string: write `\\\\b`, not `\\b`",
+    }));
+}
+
 export class ToolValidator {
   private readonly byName = new Map<string, JsonSchema>();
 
@@ -148,7 +193,11 @@ export class ToolValidator {
         continue;
       }
       if (raw === undefined) continue;
-      errors.push(...checkPrimitive(propSchema, raw, `arguments.${key}`));
+      const typeErrors = checkPrimitive(propSchema, raw, `arguments.${key}`);
+      errors.push(...typeErrors);
+      if (typeErrors.length === 0 && typeof raw === "string") {
+        errors.push(...checkDecodedEscapes(name, key, raw, `arguments.${key}`));
+      }
     }
 
     return errors.length === 0 ? { ok: true, value } : { ok: false, errors };
