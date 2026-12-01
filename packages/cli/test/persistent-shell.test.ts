@@ -121,7 +121,7 @@ describe.skipIf(process.platform === "win32")("PersistentShell cancellation", ()
       const lead = "a";
       const syllables = 60_000;
       const result = await shell.send(
-        `${JSON.stringify(process.execPath)} -e 'process.stdout.write("${lead}" + "가".repeat(${syllables}) + "\\n")'\n`,
+        `${JSON.stringify(process.execPath)} -e 'process.stdout.write("${lead}" + String.fromCodePoint(0xac00).repeat(${syllables}) + "\\n")'\n`,
         3,
       );
       expect(result.output).not.toContain("\uFFFD");
