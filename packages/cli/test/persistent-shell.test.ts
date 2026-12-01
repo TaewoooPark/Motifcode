@@ -131,3 +131,18 @@ describe.skipIf(process.platform === "win32")("PersistentShell cancellation", ()
     }
   });
 });
+
+it.skipIf(process.platform === "win32")("flushes a trailing incomplete UTF-8 sequence when the terminal exits", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "motif-shell-utf8-"));
+  const shell = new PersistentShell(dir);
+  try {
+    const result = await shell.send(
+      `exec ${JSON.stringify(process.execPath)} -e 'process.stdout.write(Buffer.from([0x61, 0xe2]))'\n`,
+      0.5,
+    );
+    expect(result.output).toContain("a\uFFFD");
+  } finally {
+    shell.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
