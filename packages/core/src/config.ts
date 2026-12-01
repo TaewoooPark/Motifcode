@@ -288,8 +288,8 @@ export function toolEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const modelKeys = new Set<string>([ENV_OPENROUTER_API_KEY, ENV_API_KEY, ENV_MORPHFACTORY_API_KEY]);
   const out: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(env)) {
-    if (modelKeys.has(name)) continue;
     const upper = name.toUpperCase();
+    if (modelKeys.has(upper)) continue;
     const secret = SECRET_NAMES.has(upper) || SECRET_NAME_PARTS.some((part) => upper.includes(part));
     if (secret && !pass.has(name)) continue;
     out[name] = value;

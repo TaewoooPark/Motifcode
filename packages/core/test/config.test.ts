@@ -247,11 +247,12 @@ describe("resolution", () => {
 
   it("lets through exactly the names MOTIF_SHELL_PASS_ENV lists, never a model key", () => {
     const env: NodeJS.ProcessEnv = {
-      MOTIF_SHELL_PASS_ENV: " GITHUB_TOKEN,,npm_token  OPENROUTER_API_KEY ",
+      MOTIF_SHELL_PASS_ENV: " GITHUB_TOKEN,,npm_token  OPENROUTER_API_KEY motif_api_key ",
       GITHUB_TOKEN: "gh",
       NPM_TOKEN: "npm",
       AWS_SECRET_ACCESS_KEY: "aws",
       OPENROUTER_API_KEY: "or",
+      motif_api_key: "dummy",
     };
     // Names are matched as written: the environment is case-sensitive, and
     // `npm_token` is not the variable that is set.
