@@ -17,6 +17,12 @@ import { StringDecoder } from "node:string_decoder";
 
 export interface RunResult {
   code: number | null;
+  /**
+   * The signal that ended the process, when one did. `code` is null then, and
+   * a caller that only prints the code shows "(exit null)", which says nothing
+   * about a segfault or an OOM kill.
+   */
+  signal: NodeJS.Signals | null;
   output: string;
   timedOut: boolean;
   /** The caller's signal fired; the process group was killed. */
@@ -115,14 +121,14 @@ export function runShell(command: string, opts: RunOptions): Promise<RunResult> 
     let timedOut = false;
     let aborted = false;
     let settled = false;
-    const finish = (code: number | null) => {
+    const finish = (code: number | null, signal: NodeJS.Signals | null = null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
       stdout.end();
       stderr.end();
-      resolve({ code, output: out, timedOut, aborted, ms: Date.now() - started });
+      resolve({ code, signal, output: out, timedOut, aborted, ms: Date.now() - started });
     };
 
     const onAbort = () => {
@@ -135,7 +141,13 @@ export function runShell(command: string, opts: RunOptions): Promise<RunResult> 
       else opts.signal.addEventListener("abort", onAbort, { once: true });
     }
 
+    // Set the moment the process ends. The 50 ms grace after `exit` below is
+    // only for collecting the last of the output; a timeout that fires inside
+    // it would otherwise mark a command that finished with 0 as timed out and
+    // signal a group that has already gone.
+    let exited = false;
     const timer = setTimeout(() => {
+      if (exited) return;
       timedOut = true;
       killGroup(child.pid);
       // Resolve on a short grace period rather than waiting for `close`: a
@@ -146,8 +158,11 @@ export function runShell(command: string, opts: RunOptions): Promise<RunResult> 
 
     // `exit` fires when the process ends; `close` waits for stdio, which can
     // outlive it. Prefer `close` when it comes, but never depend on it.
-    child.on("close", (code) => finish(code));
-    child.on("exit", (code) => setTimeout(() => finish(code), 50));
+    child.on("close", (code, signal) => finish(code, signal));
+    child.on("exit", (code, signal) => {
+      exited = true;
+      setTimeout(() => finish(code, signal), 50);
+    });
     child.on("error", (err) => {
       out += String(err);
       finish(null);

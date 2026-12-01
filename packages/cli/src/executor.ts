@@ -357,7 +357,14 @@ async function runBash(
   if (r.timedOut) {
     return { ok: false, output: `${r.output.trim()}\n(killed after ${Math.round(r.ms / 1000)}s)`.trim() };
   }
-  return { ok: r.code === 0, output: r.output.trim() || `(exit ${r.code})` };
+  if (r.code === 0) return { ok: true, output: r.output.trim() || "(exit 0)" };
+  // The status goes after the output whenever the command failed, not only
+  // when it printed nothing. The model reads this text, not `ok`: a script
+  // that printed "All checks passed" and then exited 3 was summarised as a
+  // pass, and a segfault arrived as "(exit null)".
+  if (r.code === null && r.signal === null) return { ok: false, output: r.output.trim() || "Failed to start the command." };
+  const status = r.signal ? `(killed by ${r.signal})` : `(exit ${r.code})`;
+  return { ok: false, output: `${r.output.trim()}\n${status}`.trim() };
 }
 
 function toLogicalLines(text: string): string[] {

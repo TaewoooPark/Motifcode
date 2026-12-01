@@ -1267,7 +1267,7 @@ describe("interactive session", () => {
         version: "0.2.1",
         installGlobal: async (command) => {
           ran.push(command);
-          return { code: 0, output: "added 1 package in 700ms", timedOut: false, aborted: false, ms: 700 };
+          return { code: 0, output: "added 1 package in 700ms", signal: null, timedOut: false, aborted: false, ms: 700 };
         },
       });
       open.push(s);
@@ -1288,7 +1288,7 @@ describe("interactive session", () => {
         offerInstall: true,
         installGlobal: async (command) => {
           ran.push(command);
-          return { code: 0, output: "", timedOut: false, aborted: false, ms: 1 };
+          return { code: 0, output: "", signal: null, timedOut: false, aborted: false, ms: 1 };
         },
       });
       open.push(s);
@@ -1305,7 +1305,7 @@ describe("interactive session", () => {
       const t = new GateTransport([]);
       const s = session(t, {
         offerInstall: true,
-        installGlobal: async () => ({ code: 243, output: "npm error EACCES: permission denied", timedOut: false, aborted: false, ms: 5 }),
+        installGlobal: async () => ({ code: 243, output: "npm error EACCES: permission denied", signal: null, timedOut: false, aborted: false, ms: 5 }),
       });
       open.push(s);
       await vi.waitFor(() => expect(s.screen()).toContain("Install the motif command?"));
