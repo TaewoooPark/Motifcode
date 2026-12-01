@@ -349,6 +349,38 @@ describe("the action gate", () => {
     expect(calls).toEqual([]);
   });
 
+  it("refuses a command whose single-backslash \\b decoded to a backspace", async () => {
+    // `\b` is a valid JSON escape, so the strict parse succeeds and the call
+    // arrives unrepaired with U+0008 where the model meant a word boundary.
+    const { calls, executor } = spy();
+    const { emit } = collect();
+    const transport = new ScriptedTransport([
+      raw(String.raw`</think><tool_call>{"name":"bash","arguments":{"command":"grep -rnP \bfoo\b src"}}</tool_call>`),
+      doneBody("d"),
+      doneBody("d", { confirm: true }),
+    ]);
+    await runLoop({ ...base, transport, executor, emit });
+    expect(calls).toEqual([]);
+    const refusal = String(transport.seen[1]!.messages.at(-1)!.content);
+    expect(refusal).toContain("None of the actions");
+    expect(refusal).toContain("arguments.command: contains U+0008");
+    expect(refusal).toContain("must be doubled");
+  });
+
+  it("runs a command whose \\b was escaped correctly", async () => {
+    const { executor } = spy();
+    const commands: unknown[] = [];
+    const recording: Executor = { run: async (c) => (commands.push(c.arguments["command"]), executor.run(c)) };
+    const { emit } = collect();
+    const transport = new ScriptedTransport([
+      raw(String.raw`</think><tool_call>{"name":"bash","arguments":{"command":"grep -rnP \\bfoo\\b src"}}</tool_call>`),
+      doneBody("d"),
+      doneBody("d", { confirm: true }),
+    ]);
+    await runLoop({ ...base, transport, executor: recording, emit });
+    expect(commands).toEqual([String.raw`grep -rnP \bfoo\b src`]);
+  });
+
   it("runs a re-emitted call exactly once after a refusal", async () => {
     const { calls, executor } = spy();
     const { emit } = collect();
@@ -586,6 +618,79 @@ describe("repair turn", () => {
   });
 });
 
+describe("a lifecycle callback that throws", () => {
+  // `SessionStart` and `SessionEnd` are fired and forgotten, so a rejection
+  // from either had no handler. Node ends the process on an unhandled
+  // rejection, which in the CLI meant a `SessionEnd` hook that moved the
+  // session journal killed the interactive session after it had finished.
+  // The listener sees what Node would; one `setImmediate` turn is after
+  // Node's own unhandled-rejection pass over the microtasks the loop queued.
+  async function unhandledDuring(run: () => Promise<void>): Promise<unknown[]> {
+    const seen: unknown[] = [];
+    const listener = (reason: unknown) => seen.push(reason);
+    process.on("unhandledRejection", listener);
+    try {
+      await run();
+      await new Promise((r) => setImmediate(r));
+    } finally {
+      process.off("unhandledRejection", listener);
+    }
+    return seen;
+  }
+
+  it("reports the failure and leaves nothing unhandled", async () => {
+    const { events, emit } = collect();
+    const transport = new ScriptedTransport([doneBody("d"), doneBody("d", { confirm: true })]);
+    let reason: string | undefined;
+    const unhandled = await unhandledDuring(async () => {
+      const r = await runLoop({
+        ...base,
+        transport,
+        executor: okExecutor,
+        emit,
+        lifecycle: async (event) => {
+          throw new Error(`ENOENT: ${event} journal moved`);
+        },
+      });
+      reason = r.reason;
+    });
+    expect(unhandled).toEqual([]);
+    expect(reason).toBe("done");
+    const warns = (kinds(events, "notice") as Extract<LoopEvent, { type: "notice" }>[])
+      .filter((n) => n.level === "warn")
+      .map((n) => n.text);
+    expect(warns).toContain("lifecycle SessionStart failed: ENOENT: SessionStart journal moved");
+    expect(warns).toContain("lifecycle SessionEnd failed: ENOENT: SessionEnd journal moved");
+  });
+
+  it("does not end a session from an awaited event", async () => {
+    // `OnRepair` is awaited, so a throw there rejected `runLoop` itself: a
+    // broken hook ended a session the repair turn was about to recover.
+    const { events, emit } = collect();
+    const transport = new ScriptedTransport([
+      toolCallBody("bash", { command: "cat missing" }),
+      doneBody("d"),
+      doneBody("d", { confirm: true }),
+    ]);
+    let calls = 0;
+    const executor: Executor = {
+      run: async () => (++calls === 1 ? { ok: false, output: "no such file" } : { ok: true, output: "ok" }),
+    };
+    const r = await runLoop({
+      ...base,
+      transport,
+      executor,
+      emit,
+      lifecycle: async (event) => {
+        if (event === "OnRepair") throw new Error("hook exploded");
+      },
+    });
+    expect(r.reason).toBe("done");
+    const notices = kinds(events, "notice") as Extract<LoopEvent, { type: "notice" }>[];
+    expect(notices.some((n) => n.level === "warn" && n.text === "lifecycle OnRepair failed: hook exploded")).toBe(true);
+  });
+});
+
 describe("loop detection", () => {
   it("stops when the same action repeats with the same result", async () => {
     // Motif's chat teacher was trained against repetition as an explicit
@@ -628,6 +733,27 @@ describe("loop detection", () => {
     const stalled = new LoopGuard();
     expect([1, 2, 3, 4, 5].map((i) => stalled.observe(sig(`try ${i}`), "no such file").tripped))
       .toEqual([false, false, false, false, true]);
+  });
+
+  it("does not count different successful calls with the same acknowledgement as a stall", () => {
+    const patch = (i: number) => LoopGuard.signature([{ name: "apply_patch", arguments: { patch: `f${i}` } }]);
+    const working = new LoopGuard();
+    expect([1, 2, 3, 4, 5, 6].some((i) => working.observe(patch(i), "applied", true).tripped)).toBe(false);
+    // The same successful call with the same output is still a repeat.
+    const repeating = new LoopGuard();
+    expect([1, 2, 3].map(() => repeating.observe(patch(1), "applied", true).tripped)).toEqual([false, false, true]);
+  });
+
+  it("finishes six successive edits that each answer the same way", async () => {
+    const { events, emit } = collect();
+    const edits = [1, 2, 3, 4, 5, 6].map((i) => toolCallBody("apply_patch", { patch: `edit f${i}` }));
+    const transport = new ScriptedTransport([...edits, doneBody("edited six files"), doneBody("edited six files", { confirm: true })]);
+    let calls = 0;
+    const executor: Executor = { run: async () => (calls++, { ok: true, output: "applied" }) };
+    const r = await runLoop({ ...base, transport, executor, emit });
+    expect(r.reason).toBe("done");
+    expect(calls).toBe(6);
+    expect(kinds(events, "loop_detected")).toHaveLength(0);
   });
 });
 
@@ -688,6 +814,19 @@ describe("output clamping", () => {
 
   it("leaves short output alone", () => {
     expect(clampOutput("short", 1000)).toBe("short");
+  });
+
+  it("cuts multi-byte text on character boundaries", () => {
+    // Three bytes per syllable, so a byte midpoint falls inside one two times
+    // in three; decoding half of it put U+FFFD on both sides of the mark.
+    for (const lead of ["", "a", "ab"]) {
+      const text = lead + "가".repeat(4000);
+      const out = clampOutput(text, 1000);
+      expect(out).not.toContain("\uFFFD");
+      const [head, tail] = out.split(/\n… \d+ bytes omitted …\n/);
+      const omitted = Number(/… (\d+) bytes omitted …/.exec(out)![1]);
+      expect(Buffer.byteLength(head!) + Buffer.byteLength(tail!) + omitted).toBe(Buffer.byteLength(text));
+    }
   });
 });
 

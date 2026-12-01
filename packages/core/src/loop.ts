@@ -268,8 +268,17 @@ export function clampOutput(text: string, maxBytes = MAX_TOOL_OUTPUT): string {
   if (bytes <= maxBytes) return text;
   const half = Math.floor(maxBytes / 2);
   const buf = Buffer.from(text, "utf8");
-  const head = buf.subarray(0, half).toString("utf8");
-  const tail = buf.subarray(bytes - half).toString("utf8");
+  // Cut on character boundaries. A byte offset lands inside a multi-byte
+  // character as often as not, and decoding half a character gives U+FFFD —
+  // on Korean output, at both ends of the omission mark. Continuation bytes
+  // are 0b10xxxxxx: move the head's end back and the tail's start forward
+  // past them.
+  let headEnd = half;
+  while (headEnd > 0 && (buf[headEnd]! & 0xc0) === 0x80) headEnd--;
+  let tailStart = bytes - half;
+  while (tailStart < bytes && (buf[tailStart]! & 0xc0) === 0x80) tailStart++;
+  const head = buf.subarray(0, headEnd).toString("utf8");
+  const tail = buf.subarray(tailStart).toString("utf8");
   const omitted = bytes - Buffer.byteLength(head) - Buffer.byteLength(tail);
   return `${head}\n… ${omitted} bytes omitted …\n${tail}`;
 }
@@ -378,14 +387,34 @@ export async function runLoop(opts: LoopOptions): Promise<LoopResult> {
   // where the bad call gets in.
   const validator = new ToolValidator(tools);
 
+  // A failing observer is reported, never rethrown. `SessionStart` and
+  // `SessionEnd` are fired and forgotten, so a rejection here had no handler
+  // and Node ended the process: a `SessionEnd` hook that moved the session
+  // journal made the CLI's own `hook` event write fail with ENOENT, after the
+  // session had already finished. The awaited events are no different in
+  // kind; a hook that breaks on `OnRepair` would otherwise end a session the
+  // model was about to recover. The warning goes through `emit`, which may be
+  // the very thing that failed, so its own failure is dropped too.
   const lifecycle = async (event: LifecycleEvent, detail?: string): Promise<void> => {
     if (!opts.lifecycle) return;
-    await opts.lifecycle(event, {
-      scopeId,
-      turn,
-      channel,
-      ...(detail !== undefined ? { detail } : {}),
-    });
+    try {
+      await opts.lifecycle(event, {
+        scopeId,
+        turn,
+        channel,
+        ...(detail !== undefined ? { detail } : {}),
+      });
+    } catch (err) {
+      try {
+        emit({
+          type: "notice",
+          level: "warn",
+          text: `lifecycle ${event} failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      } catch {
+        // Nowhere left to report it.
+      }
+    }
   };
 
   const toolNames = tools.map((t) => ("function" in t && t.function ? t.function.name : ""));
@@ -992,7 +1021,7 @@ export async function runLoop(opts: LoopOptions): Promise<LoopResult> {
     }
 
     if (signal?.aborted) return finish("aborted");
-    const verdict = guard.observe(LoopGuard.signature(calls), combinedOutput);
+    const verdict = guard.observe(LoopGuard.signature(calls), combinedOutput, !anyFailure);
     if (verdict.tripped) {
       emit({ type: "loop_detected", signature: verdict.signature.slice(0, 120), repeats: verdict.repeats });
       return finish("loop_detected");

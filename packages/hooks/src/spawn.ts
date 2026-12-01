@@ -13,6 +13,7 @@
  */
 
 import { spawn, type SpawnOptions } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 
 export interface RunResult {
   code: number | null;
@@ -95,14 +96,27 @@ export function runShell(command: string, opts: RunOptions): Promise<RunResult> 
       child.stdin?.end(opts.stdin);
     }
 
+    // One decoder per stream. A pipe delivers bytes in chunks of whatever size
+    // the kernel chose, and a chunk boundary falls inside a multi-byte
+    // character as often as not; decoding each chunk on its own turned every
+    // such character into U+FFFD — in Korean output, about one per 64 KB.
+    // The decoder holds an incomplete sequence back until the rest arrives.
     let out = "";
-    const collect = (chunk: Buffer) => {
-      const room = cap - out.length;
-      if (room <= 0) return;
-      out += chunk.toString().slice(0, room);
+    const collector = () => {
+      const decoder = new StringDecoder("utf8");
+      const append = (text: string) => {
+        const room = cap - out.length;
+        if (room > 0 && text !== "") out += text.slice(0, room);
+      };
+      return {
+        data: (chunk: Buffer) => append(decoder.write(chunk)),
+        end: () => append(decoder.end()),
+      };
     };
-    child.stdout?.on("data", collect);
-    child.stderr?.on("data", collect);
+    const stdout = collector();
+    const stderr = collector();
+    child.stdout?.on("data", stdout.data);
+    child.stderr?.on("data", stderr.data);
 
     let timedOut = false;
     let aborted = false;
@@ -112,6 +126,8 @@ export function runShell(command: string, opts: RunOptions): Promise<RunResult> 
       settled = true;
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);
+      stdout.end();
+      stderr.end();
       resolve({ code, signal, output: out, timedOut, aborted, ms: Date.now() - started });
     };
 
