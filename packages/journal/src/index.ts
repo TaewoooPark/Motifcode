@@ -142,10 +142,63 @@ export interface ScopeIdentity {
 
 const APPEND_EXISTING = constants.O_WRONLY | constants.O_APPEND;
 
+/**
+ * A checkpoint as it is written to disk.
+ *
+ * The loop checkpoints about four times a turn, and every checkpoint carried
+ * the whole transcript, so the file grew with the square of the session: 200
+ * turns of 4 KB tool output was 345 MB on disk, and by 280 turns the file was
+ * past the longest string V8 will build — `listSessions` dropped it and
+ * `loadResume` threw, which is the long run being unresumable exactly when it
+ * mattered most. A checkpoint now names the previous checkpoint in its scope,
+ * how many of its messages still stand, and only the messages after those.
+ * `parseJournal` puts the full transcript back, so nothing that reads a parsed
+ * journal sees the difference, and a checkpoint that does carry
+ * `state.messages` — every one written before this, or one a test rewrote —
+ * is read as complete exactly as before.
+ */
+type StoredCheckpoint = {
+  t: "checkpoint";
+  state: Omit<LoopCheckpoint, "messages"> & { messages?: Message[] };
+  messagesBase?: number;
+  messagesKeep?: number;
+  messagesAppend?: Message[];
+};
+
+/**
+ * Same message, judged without serialising it.
+ *
+ * The loop hands over a shallow copy of every message each time, so the
+ * objects never match by reference — but their fields do: the content string
+ * and the `tool_calls` array are the very values the session holds. The
+ * context ledger is append-only and never rewrites a message in place, so a
+ * field that is `===` has not changed. Anything else — a dropped turn, a
+ * restart with a new system turn, a copy that went through JSON — compares
+ * unequal and costs bytes, never correctness.
+ */
+function sameMessage(a: Message, b: Message): boolean {
+  const left = a as unknown as Record<string, unknown>;
+  const right = b as unknown as Record<string, unknown>;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  for (const key of keys) {
+    if (!Object.hasOwn(right, key) || left[key] !== right[key]) return false;
+  }
+  return true;
+}
+
 export class Journal {
   private headerWritten = false;
   private seq = 0;
   private expectedFile?: { dev: bigint; ino: bigint; size: bigint };
+  /**
+   * The last checkpoint written per scope, as a snapshot of its messages.
+   *
+   * A snapshot rather than the caller's array: a caller that pushed onto the
+   * array it had already handed over would otherwise make the old checkpoint
+   * look like it already held the new messages, and the delta would drop them.
+   */
+  private readonly checkpoints = new Map<string, { seq: number; messages: Message[] }>();
 
   constructor(
     readonly path: string,
@@ -187,6 +240,7 @@ export class Journal {
 
   record(scope: ScopeIdentity, record: JournalRecordV2): number {
     this.ensureHeader();
+    const stored = record.t === "checkpoint" ? this.encodeCheckpoint(scope.scopeId, record.state) : record;
     this.seq += 1;
     this.write({
       v: 2,
@@ -197,9 +251,46 @@ export class Journal {
       ...(scope.parentScopeId !== undefined ? { parentScopeId: scope.parentScopeId } : {}),
       scopeKind: scope.scopeKind,
       ...(scope.agentName !== undefined ? { agentName: scope.agentName } : {}),
-      record,
+      // The on-disk checkpoint form; `parseJournal` turns it back into a record.
+      record: stored as JournalRecordV2,
     });
+    // Only after the write: a checkpoint that never reached the file must not
+    // become the base the next one is written against.
+    if (record.t === "checkpoint") {
+      this.checkpoints.set(scope.scopeId, { seq: this.seq, messages: record.state.messages.map((m) => ({ ...m })) });
+    } else if (record.t === "scope_end") {
+      // A finished subagent's transcript need not be held for the rest of the run.
+      this.checkpoints.delete(scope.scopeId);
+    }
     return this.seq;
+  }
+
+  /**
+   * The previous checkpoint's surviving messages plus what came after them.
+   *
+   * The shared prefix may be shorter than the previous transcript: a turn that
+   * produced nothing is dropped and replaced by a nudge, and writing the whole
+   * transcript again for that would put the quadratic growth back on exactly
+   * the runs that stall. With nothing shared — a new segment's system turn —
+   * the checkpoint is written in full.
+   */
+  private encodeCheckpoint(scopeId: string, state: LoopCheckpoint): StoredCheckpoint {
+    const previous = this.checkpoints.get(scopeId);
+    const messages = state.messages;
+    let keep = 0;
+    if (previous) {
+      const limit = Math.min(previous.messages.length, messages.length);
+      while (keep < limit && sameMessage(previous.messages[keep]!, messages[keep]!)) keep++;
+    }
+    if (!previous || keep === 0) return { t: "checkpoint", state };
+    const { messages: _full, ...rest } = state;
+    return {
+      t: "checkpoint",
+      state: rest,
+      messagesBase: previous.seq,
+      messagesKeep: keep,
+      messagesAppend: messages.slice(keep),
+    };
   }
 
   /** An event sink bound to one scope, ready to hand to the loop. */
@@ -271,6 +362,7 @@ export function parseJournal(text: string): ParsedJournal {
   const out: ParsedJournal = { records: [], truncatedTail: false };
   let lastSeq = 0;
   let runId: string | undefined;
+  const lastCheckpoint = new Map<string, { seq: number; messages: Message[] }>();
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
@@ -308,6 +400,33 @@ export function parseJournal(text: string): ParsedJournal {
       out.corruptAtSeq = env.seq;
       out.corruption = `run id changed from ${runId} to ${env.runId}`;
       return out;
+    }
+    if (env.record.t === "checkpoint") {
+      // A checkpoint written as a delta is rebuilt here, once, so every reader
+      // of a parsed journal gets the transcript in full. Its base must be the
+      // last checkpoint of the same scope, which is the only one the writer
+      // ever names; anything else means a record went missing, and guessing
+      // at a transcript is worse than refusing it. A checkpoint that carries
+      // its own `state.messages` is complete whatever else it says, and one
+      // with neither is left exactly as written.
+      const stored = env.record as StoredCheckpoint;
+      if (Array.isArray(stored.state?.messages)) {
+        lastCheckpoint.set(env.scopeId, { seq: env.seq, messages: stored.state.messages });
+      } else if (stored.messagesBase !== undefined) {
+        const base = lastCheckpoint.get(env.scopeId);
+        const keep = stored.messagesKeep;
+        if (
+          base === undefined || base.seq !== stored.messagesBase || typeof keep !== "number" ||
+          keep < 0 || keep > base.messages.length || !Array.isArray(stored.messagesAppend)
+        ) {
+          out.corruptAtSeq = env.seq;
+          out.corruption = `checkpoint ${env.seq} names a base checkpoint this journal does not have`;
+          return out;
+        }
+        const messages = [...base.messages.slice(0, keep), ...stored.messagesAppend];
+        env.record = { t: "checkpoint", state: { ...stored.state, messages } };
+        lastCheckpoint.set(env.scopeId, { seq: env.seq, messages });
+      }
     }
     lastSeq = env.seq;
     out.records.push(env);
