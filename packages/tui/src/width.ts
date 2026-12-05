@@ -51,9 +51,12 @@ function isWide(cp: number): boolean {
 }
 
 function isZeroWidth(cp: number): boolean {
-  // Combining marks, variation selectors, ZWJ.
+  // Combining marks, variation selectors, ZWJ, and the vowel and final
+  // consonant jamo of a decomposed (NFD) Hangul syllable, which join the
+  // leading consonant's two columns. macOS stores file names this way.
   return (
     (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1160 && cp <= 0x11ff) ||
     (cp >= 0x200b && cp <= 0x200f) ||
     (cp >= 0xfe00 && cp <= 0xfe0f) ||
     cp === 0x200d
