@@ -42,6 +42,22 @@ describe("terminal width policy", () => {
     expect(truncateToWidth("ab🚀", 3)).toBe("ab…");
   });
 
+  it("measures decomposed (NFD) Hangul, as macOS file names are stored, like the composed syllable", () => {
+    const composed = "한글.md";
+    const decomposed = composed.normalize("NFD");
+    expect(decomposed).not.toBe(composed);
+    expect(displayWidth(decomposed)).toBe(displayWidth(composed));
+    expect(wrapToWidth(decomposed, 3).map((row) => row.normalize("NFC"))).toEqual(["한", "글.", "md"]);
+    expect(truncateToWidth(decomposed, 4).normalize("NFC")).toBe("한…");
+  });
+
+  it.each(["한".normalize("NFD"), "가\u11a8"])("keeps %s together at a clipping boundary", (syllable) => {
+    vi.stubEnv("MOTIF_AMBIGUOUS_WIDTH", "1");
+    expect(truncateEndToWidth(syllable + "abcdefghi", 10)).toBe("…abcdefghi");
+    expect(truncateEndToWidth("abc" + syllable, 3)).toBe("…" + syllable);
+    expect(wrapToWidth(syllable + "a", 1)).toEqual(["?", "a"]);
+  });
+
   it("measures and projects tabs consistently without emitting terminal tab movement", () => {
     expect(displayWidth("a\tb")).toBe(6);
     expect(wrapToWidth("a\tb", 3)).toEqual(["a  ", "  b"]);

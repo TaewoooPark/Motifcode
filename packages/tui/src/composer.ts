@@ -14,7 +14,7 @@
  * is not text.
  */
 
-import { displayWidth, expandTabs, truncateToWidth } from "./width.js";
+import { displayWidth, expandTabs, singleColumnProjection, truncateToWidth } from "./width.js";
 
 export interface ComposerSnapshot {
   text: string;
@@ -329,8 +329,17 @@ export function renderComposer(state: ComposerSnapshot, opts: ComposerRenderOpti
     used = 0;
   };
 
+  const placeCursor = (): void => {
+    // A zero-width jamo can stay on a full row. An insertion there starts the next row.
+    const full = used >= room;
+    cursorRow = rows.length + (full ? 1 : 0);
+    cursorCol = prefixWidth + (full ? 0 : used);
+  };
+
+  const project = room < 2 ? singleColumnProjection() : undefined;
   for (const ch of state.text) {
     if (ch === "\n") {
+      project?.(ch); // A jamo after a newline belongs to the new line.
       if (index === state.cursor) {
         cursorRow = rows.length;
         cursorCol = prefixWidth + used;
@@ -343,13 +352,10 @@ export function renderComposer(state: ComposerSnapshot, opts: ComposerRenderOpti
     // while it remains one editable code point in the original draft.
     let first = true;
     for (const part of expandTabs(ch)) {
-      const shown = displayWidth(part) > room ? "?" : part;
+      const shown = project?.(part) ?? part;
       const w = displayWidth(shown);
       if (used + w > room && used > 0) flush();
-      if (index === state.cursor && first) {
-        cursorRow = rows.length;
-        cursorCol = prefixWidth + used;
-      }
+      if (index === state.cursor && first) placeCursor();
       if (opts.commandRange && index >= opts.commandRange.start && index < opts.commandRange.end) {
         commandRange = { start: commandRange?.start ?? body.length, end: body.length + shown.length };
       }
@@ -359,17 +365,8 @@ export function renderComposer(state: ComposerSnapshot, opts: ComposerRenderOpti
     }
     index += 1;
   }
-  // The cursor after the last character.
-  if (state.cursor >= index) {
-    if (used >= room) {
-      flush();
-      cursorRow = rows.length;
-      cursorCol = prefixWidth;
-    } else {
-      cursorRow = rows.length;
-      cursorCol = prefixWidth + used;
-    }
-  }
+  if (state.cursor >= index) placeCursor();
   flush();
+  if (cursorRow === rows.length) flush();
   return { rows, cursorRow, cursorCol, placeholder: false };
 }

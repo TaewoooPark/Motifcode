@@ -50,10 +50,17 @@ function isWide(cp: number): boolean {
   return false;
 }
 
+function isHangulContinuation(cp: number): boolean {
+  return cp >= 0x1160 && cp <= 0x11ff;
+}
+
 function isZeroWidth(cp: number): boolean {
-  // Combining marks, variation selectors, ZWJ.
+  // Combining marks, variation selectors, ZWJ, and the vowel and final
+  // consonant jamo of a decomposed (NFD) Hangul syllable, which join the
+  // leading consonant's two columns. macOS stores file names this way.
   return (
     (cp >= 0x0300 && cp <= 0x036f) ||
+    isHangulContinuation(cp) ||
     (cp >= 0x200b && cp <= 0x200f) ||
     (cp >= 0xfe00 && cp <= 0xfe0f) ||
     cp === 0x200d
@@ -72,6 +79,16 @@ export function displayWidth(s: string): number {
     w += isWide(cp) ? 2 : eastAsianWidth(cp, { ambiguousAsWide: process.env["MOTIF_AMBIGUOUS_WIDTH"] === "2" });
   }
   return w;
+}
+
+/** Project a stream of code points into a one-column viewport, one placeholder per wide glyph. */
+export function singleColumnProjection(): (ch: string) => string {
+  let replacedWideGlyph = false;
+  return (ch) => {
+    if (replacedWideGlyph && isHangulContinuation(ch.codePointAt(0)!)) return "";
+    replacedWideGlyph = displayWidth(ch) > 1;
+    return replacedWideGlyph ? "?" : ch;
+  };
 }
 
 /**
@@ -115,7 +132,8 @@ export function truncateEndToWidth(s: string, columns: number, ellipsis = "…")
     out = chars[i]! + out;
     w += cw;
   }
-  return ellipsis + out;
+  // A vowel or final jamo at the cut belongs to the syllable we omitted.
+  return ellipsis + out.replace(/^[\u1160-\u11ff]+/u, "");
 }
 
 /** Pad on the right to a column budget. */
@@ -163,10 +181,11 @@ export function wrapToWidth(s: string, columns: number): string[] {
   const rows: string[] = [];
   let row = "";
   let used = 0;
+  const project = width < 2 ? singleColumnProjection() : undefined;
   for (const ch of expandTabs(s)) {
     // A two-column glyph cannot fit a one-column terminal. Keep the source
     // intact and use an ASCII placeholder only in this displayed projection.
-    const shown = displayWidth(ch) > width ? "?" : ch;
+    const shown = project?.(ch) ?? ch;
     const w = displayWidth(shown);
     if (used + w > width && used > 0) {
       rows.push(row);
