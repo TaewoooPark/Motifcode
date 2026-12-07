@@ -21,6 +21,17 @@ function screen(write: (s: string) => void): Screen {
   });
 }
 
+it("renders each decomposed syllable as one placeholder in a one-column transcript", () => {
+  const paint = (text: string): string => {
+    const out: string[] = [];
+    const s = new Screen({ write: (chunk) => out.push(chunk), columns: () => 1, interactive: true, now: () => 1_000 });
+    s.append({ kind: "user", text });
+    s.finish();
+    return out.join("");
+  };
+  expect(paint("한a".normalize("NFD"))).toBe(paint("한a"));
+});
+
 describe("unchanged footer redraws", () => {
   afterEach(() => {
     vi.useRealTimers();

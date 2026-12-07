@@ -238,14 +238,32 @@ describe("narrow composer rendering", () => {
     expect(rendered).toMatchObject({ cursorRow: 0, cursorCol: 2 });
   });
 
-  it("projects a wide glyph in a one-column viewport without changing the draft", () => {
+  it.each(["한a", "한a".normalize("NFD")])("projects %s in one column without changing the draft", (text) => {
     const c = new Composer();
-    c.insert("한a");
+    c.insert(text);
     c.left();
     const rendered = renderComposer(c.snapshot(), { width: 1 });
     expect(rendered.rows).toEqual([{ prefix: "", body: "?" }, { prefix: "", body: "a" }]);
     expect(rendered).toMatchObject({ cursorRow: 1, cursorCol: 0 });
-    expect(c.submit()).toBe("한a");
+    expect(c.submit()).toBe(text);
+  });
+
+  it.each([1, 2])("places the caret inside a decomposed syllable at a full %i-column row boundary", (room) => {
+    const syllable = "한".normalize("NFD");
+    const opts = { width: 2 + room, prompt: "> " };
+    for (const tail of ["", "a", "\na"]) {
+      const text = syllable + tail;
+      for (const cursor of [1, 2]) {
+        const before = renderComposer({ text, cursor }, opts);
+        expect(before.rows.map((row) => row.body)).toEqual([room === 1 ? "?" : syllable, tail.trimStart()]);
+        expect(before).toMatchObject({ cursorRow: 1, cursorCol: 2 });
+
+        const chars = [...text];
+        chars.splice(cursor, 0, "x");
+        const inserted = renderComposer({ text: chars.join(""), cursor }, opts);
+        expect(inserted.rows[before.cursorRow]!.body.startsWith("x")).toBe(true);
+      }
+    }
   });
 
   it("locates the caret after an ambiguous glyph under either terminal policy", () => {

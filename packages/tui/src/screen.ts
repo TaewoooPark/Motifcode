@@ -49,7 +49,7 @@ import {
 } from "./render.js";
 import { compactReadings, readings, statusLine } from "./statusline.js";
 import { NO_COLOR, paint, severityColor, style, term } from "./theme.js";
-import { displayWidth, expandTabs, truncateToWidth, wrapToWidth } from "./width.js";
+import { displayWidth, expandTabs, singleColumnProjection, truncateToWidth, wrapToWidth } from "./width.js";
 import type { LoopEvent } from "@motifcode/core";
 
 export interface ScreenOptions {
@@ -480,16 +480,19 @@ export class Screen {
         used = 0;
         asciiOnly = true;
       };
+      const project = width < 2 ? singleColumnProjection() : undefined;
       for (const [token] of coloured.matchAll(/\x1b\[[0-9;]*m|[\s\S]/gu)) {
         if (token.startsWith("\x1b")) {
           row += token;
           activeStyle = token === style.reset ? "" : activeStyle + token;
-        } else if (token === "\n") {
-          endRow();
         } else {
-          const columns = displayWidth(token);
-          const shown = columns > width ? "?" : token;
-          const size = columns > width ? 1 : columns;
+          const shown = project?.(token) ?? token;
+          if (shown === "\n") {
+            endRow();
+            continue;
+          }
+          if (shown === "") continue;
+          const size = displayWidth(shown);
           const ascii = shown >= " " && shown <= "~";
           // Leave ordinary ASCII wraps to the terminal so it can reflow them
           // on widening. Use explicit rows where Unicode width policies vary.
