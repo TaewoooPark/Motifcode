@@ -23,8 +23,11 @@ import {
   parseJournal,
   summarize,
   type GraderResult,
+  type JournalEnvelopeV2,
   type ScopeIdentity,
 } from "../src/index.js";
+
+type Message = LoopCheckpoint["messages"][number];
 
 const ROOT: ScopeIdentity = { scopeId: "root", scopeKind: "root" };
 const CHILD: ScopeIdentity = {
@@ -407,5 +410,113 @@ describe("resume", () => {
     const j = newJournal();
     j.record(ROOT, { t: "scope_start", task: "t", initialMessages: [] });
     expect(checkResumable(loadResume(j.path), current)).toContain("no checkpoint");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+
+describe("checkpoints grow with the session, not its square", () => {
+  it("keeps a 100-turn run linear and restores its exact transcript", async () => {
+    // Every checkpoint used to carry the whole transcript, about four a turn:
+    // 100 turns of 4 KB output was 88 MB, some 200 times the transcript, and a
+    // few hundred turns made a file no reader could load. What remains per
+    // checkpoint is bounded by one turn — the new messages and the loop
+    // guard's copy of the last output — so the file stays a small multiple of
+    // what the run said.
+    const j = newJournal();
+    const output = "x".repeat(4000);
+    const turns = 100;
+    let last: LoopCheckpoint | undefined;
+    await runLoop({
+      tools: [...CORE_TOOLS],
+      system: () => "You are motifcode.",
+      userTask: "read everything",
+      transport: new ScriptedTransport(Array.from({ length: turns }, (_, i) => toolCallBody("read", { path: `f${i}` }))),
+      maxTurns: turns,
+      executor: { run: async (call) => ({ ok: true, output: call.id + output }) },
+      emit: j.sinkFor(ROOT),
+      onCheckpoint: (cp) => {
+        last = cp;
+        j.checkpointFor(ROOT)(cp);
+      },
+    });
+    const transcript = JSON.stringify(last!.messages).length;
+    expect(last!.messages.filter((m) => m.role === "tool")).toHaveLength(turns);
+    expect(statSync(j.path).size).toBeLessThan(10 * transcript);
+    expect(loadResume(j.path).checkpoint).toEqual(last);
+  });
+
+  it("rebuilds every checkpoint across a dropped turn, a restart and a child scope", () => {
+    const j = newJournal();
+    const sys = { role: "system" as const, content: "sys" };
+    const task = { role: "user" as const, content: "task" };
+    const a1 = { role: "assistant" as const, content: "", tool_calls: [{ id: "c1", type: "function" as const, function: { name: "read", arguments: { path: "a" } } }] };
+    const t1 = { role: "tool" as const, tool_call_id: "c1", content: "A" };
+    const root: Message[][] = [
+      [sys, task],
+      [sys, task, a1],
+      [sys, task, a1, t1],
+      // A no-action turn dropped and replaced by a nudge.
+      [sys, task, a1, { role: "user", content: "nudge" }],
+      // A channel change: a new system turn, nothing shared.
+      [{ role: "system", content: "sys2" }, { role: "user", content: "task again" }],
+      [{ role: "system", content: "sys2" }, { role: "user", content: "task again" }, { role: "assistant", content: "done" }],
+    ];
+    const child: Message[][] = [[sys, { role: "user", content: "look" }], [sys, { role: "user", content: "look" }, { role: "assistant", content: "seen" }]];
+    const written: [string, Message[]][] = [];
+    // Shallow copies each time, as the loop hands them over.
+    const write = (scope: ScopeIdentity, messages: Message[]) => {
+      j.checkpointFor(scope)(checkpoint({ scopeId: scope.scopeId, messages: messages.map((m) => ({ ...m })) }));
+      written.push([scope.scopeId, messages]);
+    };
+    write(ROOT, root[0]!);
+    write(CHILD, child[0]!);
+    for (const m of root.slice(1, 4)) write(ROOT, m);
+    write(CHILD, child[1]!);
+    for (const m of root.slice(4)) write(ROOT, m);
+
+    // A caller that keeps appending to the array it already handed over must
+    // not make the earlier checkpoint look like it held the later messages.
+    const reused: Message[] = [sys, task];
+    j.checkpointFor(CHILD)(checkpoint({ scopeId: CHILD.scopeId, messages: reused }));
+    written.push([CHILD.scopeId, [sys, task]]);
+    reused.push({ role: "assistant", content: "more" });
+    j.checkpointFor(CHILD)(checkpoint({ scopeId: CHILD.scopeId, messages: reused }));
+    written.push([CHILD.scopeId, [sys, task, { role: "assistant", content: "more" }]]);
+
+    const raw = readFileSync(j.path, "utf8").trim().split("\n").slice(1).map((l) => JSON.parse(l) as { record: Record<string, unknown> });
+    expect(raw.filter((l) => l.record["messagesBase"] !== undefined).length).toBeGreaterThan(raw.length / 2);
+    const parsed = parseJournal(readFileSync(j.path, "utf8"));
+    expect(parsed.corruption).toBeUndefined();
+    expect(parsed.records.map((r) => [r.scopeId, r.record.t === "checkpoint" ? r.record.state.messages : null])).toEqual(written);
+    expect(loadResume(j.path).checkpoint?.messages).toEqual(root.at(-1));
+  });
+
+  it("still reads checkpoints that carry the whole transcript", () => {
+    // Every journal written before deltas, and any fixture that rewrites one.
+    const runId = header().runId;
+    const lines = [
+      JSON.stringify({ t: "header", header: header() }),
+      ...[[{ role: "user", content: "t" }], [{ role: "user", content: "t" }, { role: "assistant", content: "ok" }]].map((messages, i) =>
+        JSON.stringify({ v: 2, seq: i + 1, at: "2026-08-20T00:00:00Z", runId, scopeId: "root", scopeKind: "root", record: { t: "checkpoint", state: checkpoint({ messages: messages as Message[] }) } })),
+    ];
+    const dir = mkdtempSync(join(tmpdir(), "motif-journal-"));
+    const path = join(dir, "old.jsonl");
+    writeFileSync(path, lines.join("\n") + "\n");
+    expect(loadResume(path).checkpoint?.messages).toEqual([{ role: "user", content: "t" }, { role: "assistant", content: "ok" }]);
+    expect(listSessions(dir)).toHaveLength(1);
+  });
+
+  it("refuses a delta whose base checkpoint is missing", () => {
+    const j = newJournal();
+    j.checkpointFor(ROOT)(checkpoint({ messages: [{ role: "user", content: "t" }] }));
+    j.checkpointFor(ROOT)(checkpoint({ messages: [{ role: "user", content: "t" }, { role: "assistant", content: "ok" }] }));
+    const lines = readFileSync(j.path, "utf8").trim().split("\n");
+    const first = JSON.parse(lines[1]!) as JournalEnvelopeV2;
+    first.record = { t: "event", event: { type: "turn_start", turn: 1 } };
+    lines[1] = JSON.stringify(first);
+    const parsed = parseJournal(lines.join("\n") + "\n");
+    expect(parsed.corruption).toContain("base checkpoint");
+    expect(loadResume(j.path).checkpoint?.messages).toHaveLength(2);
   });
 });
