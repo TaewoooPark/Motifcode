@@ -95,7 +95,7 @@ import { expandSkillInput } from "./skill-input.js";
 import { localMcpAuthTarget } from "./mcp-connect.js";
 import { findCommand, parseSlash } from "./commands.js";
 
-const VERSION = "0.5.2";
+const VERSION = "0.5.3";
 
 interface Args {
   command: string;
