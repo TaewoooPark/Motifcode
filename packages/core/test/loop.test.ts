@@ -337,6 +337,28 @@ describe("the action gate", () => {
     expect(calls).toEqual([]);
   });
 
+  it("never runs two calls glued into one command when a closer is missing", async () => {
+    // `<tool_call>{A}<tool_call>{B}</tool_call>` used to reach the executor as
+    // one bash call, repaired and marked complete, whose command was A's tail,
+    // the second tag and B's head.
+    const commands: unknown[] = [];
+    const executor: Executor = {
+      run: async (c) => {
+        commands.push(c.arguments["command"]);
+        return { ok: true, output: "ok" };
+      },
+    };
+    const { emit } = collect();
+    const call = JSON.stringify({ name: "bash", arguments: { command: "echo hi > out.txt" } });
+    const transport = new ScriptedTransport([
+      raw(`</think><tool_call>${call}<tool_call>${call}</tool_call>`),
+      doneBody("d"),
+      doneBody("d", { confirm: true }),
+    ]);
+    await runLoop({ ...base, transport, executor, emit });
+    expect(commands).toEqual(["echo hi > out.txt", "echo hi > out.txt"]);
+  });
+
   it("refuses everything when the response hit the output token cap", async () => {
     const { calls, executor } = spy();
     const { emit } = collect();

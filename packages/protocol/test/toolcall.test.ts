@@ -324,6 +324,35 @@ describe("truncation is not the same as a missing tag", () => {
     expect(r.calls).toHaveLength(1);
     expect(r.calls[0]!.repair).toMatchObject({ complete: false });
   });
+
+  it("does not glue a block missing its closer onto the next call", () => {
+    // Motif's repetition drops the first closer: `<tool_call>{A}<tool_call>{B}
+    // </tool_call>`. Read as one block, the quote rungs took the quotes around
+    // the second tag as content and returned a single complete call whose cmd
+    // was A's tail, the tag and B's head.
+    const call = '{"name": "run_code", "arguments": {"cmd": "echo hi > out.txt"}}';
+    const r = parseToolCalls(`<tool_call>${call}<tool_call>${call}</tool_call>`, ctx);
+    expect(r.calls.map((c) => c.arguments["cmd"])).toEqual(["echo hi > out.txt", "echo hi > out.txt"]);
+    expect(r.calls[0]!.repair).toMatchObject({ kind: "truncation", complete: true });
+  });
+
+  it("refuses the unclosed half when its payload was itself cut off", () => {
+    const r = parseToolCalls(
+      '<tool_call>{"name": "run_code", "arguments": {"cmd": "rm -rf /tmp/bu<tool_call>{"name": "run_code", "arguments": {"cmd": "ls"}}</tool_call>',
+      ctx,
+    );
+    expect(r.calls.map((c) => c.arguments["cmd"])).toEqual(["ls"]);
+    expect(r.truncated).toBe(true);
+    expect(r.unrecoverable).toHaveLength(1);
+  });
+
+  it("keeps a literal tag inside a strictly valid argument", () => {
+    const call = JSON.stringify({ name: "run_code", arguments: { cmd: "grep -rn '<tool_call>' src" } });
+    const r = parseToolCalls(`<tool_call>${call}</tool_call>`, ctx);
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]!.arguments["cmd"]).toBe("grep -rn '<tool_call>' src");
+    expect(r.calls[0]!.repaired).toBe(false);
+  });
 });
 
 describe("a tool call written without its tags", () => {
