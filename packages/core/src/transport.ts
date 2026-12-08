@@ -58,8 +58,26 @@ export interface HttpTransportOptions {
   model: string;
   apiKey?: string;
   fetchImpl?: typeof fetch;
-  /** Abandon a request that has produced nothing for this long. */
+  /** Abandon a request whose response, body included, is not in by then. */
   requestTimeoutMs?: number;
+  /**
+   * Abandon a streamed response that has sent no bytes for this long.
+   *
+   * Streams only, and on top of the deadline rather than instead of it. At 30
+   * minutes the deadline is a long wait on a server that sent its headers and
+   * one reasoning delta and then went quiet, and a live stream sends something
+   * every few tokens, so a gap is the earlier sign of a dead one. Default 10
+   * minutes: the longest whole request in the campaign measured at
+   * `relaxNodeHttpTimeouts` took 286.6 s (p99 254.2 s), and a gap between two
+   * chunks is at most part of one request. Twice that leaves room for a slow
+   * prefill before the first token.
+   *
+   * The non-streaming path gets no watchdog. The tool path is deliberately
+   * non-streaming, its body arrives only once the whole completion is done,
+   * and a server can rightly send nothing for 200-300 s before it does. There
+   * the deadline is the only bound.
+   */
+  streamIdleTimeoutMs?: number;
 }
 
 /* ------------------------------------------------------------------ */
@@ -384,6 +402,7 @@ export class HttpTransport implements Transport {
   private readonly apiKey?: string;
   private readonly fetchImpl: typeof fetch;
   private readonly requestTimeoutMs: number;
+  private readonly streamIdleTimeoutMs: number;
 
   constructor(opts: HttpTransportOptions) {
     this.endpoint = normalizeEndpoint(opts.endpoint);
@@ -393,6 +412,7 @@ export class HttpTransport implements Transport {
     this.apiKey = opts.apiKey;
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30 * 60_000;
+    this.streamIdleTimeoutMs = opts.streamIdleTimeoutMs ?? 10 * 60_000;
   }
 
   async complete(req: CompletionRequest): Promise<CompletionResponse> {
@@ -408,9 +428,22 @@ export class HttpTransport implements Transport {
     // The caller's signal and our deadline, combined. A long agentic turn can
     // legitimately take minutes, so the deadline is generous — but unbounded
     // waiting on a wedged engine is how a session stops without ever failing.
+    //
+    // The deadline covers the body too, so it is cleared only once the body is
+    // in. It used to be cleared as soon as `fetch` resolved, which is when the
+    // headers arrive, and `relaxNodeHttpTimeouts` turns off undici's own body
+    // timeout: a server that sent its headers, or one SSE chunk, and then went
+    // quiet held the request pending forever. No error meant no retry either.
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), this.requestTimeoutMs);
-    const signals = [req.signal, timeout.signal].filter((s): s is AbortSignal => s !== undefined);
+    // Armed only while a stream is read; see `streamIdleTimeoutMs`.
+    const idle = new AbortController();
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const touch = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => idle.abort(), this.streamIdleTimeoutMs);
+    };
+    const signals = [req.signal, timeout.signal, idle.signal].filter((s): s is AbortSignal => s !== undefined);
 
     let res: Response;
     try {
@@ -421,6 +454,7 @@ export class HttpTransport implements Transport {
         signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
       });
     } catch (err) {
+      clearTimeout(timer);
       if (req.signal?.aborted) {
         throw new TransportError("request aborted", { kind: "aborted", cause: err });
       }
@@ -445,12 +479,11 @@ export class HttpTransport implements Transport {
         kind: "network",
         cause: err,
       });
-    } finally {
-      clearTimeout(timer);
     }
 
     if (!res.ok) {
       const text = await res.text().catch(() => "");
+      clearTimeout(timer);
       // Include the body. A bare "400 Bad Request" tells nobody anything, and
       // the server almost always says exactly which field it rejected.
       const detail = text.trim().slice(0, 400);
@@ -485,23 +518,45 @@ export class HttpTransport implements Transport {
     // A server — or a proxy in front of one — may answer a streaming request
     // with a plain JSON body. The content type says which arrived.
     const streamed = /text\/event-stream/i.test(res.headers.get("content-type") ?? "");
-    if (req.onDelta && streamed) {
-      try {
-        json = await readStream(res, req, req.onDelta, this.openRouter);
-      } catch (err) {
-        if (TransportError.is(err)) throw err;
-        if (req.signal?.aborted || isAbort(err)) throw new TransportError("request aborted", { kind: "aborted", cause: err });
-        throw new TransportError(`stream from ${url} failed: ${describe(err)}`, { kind: "network", cause: err });
+    // Which of our own signals cut the body short, if one did. The caller's
+    // abort is checked first and stays `aborted`; ours are `timeout`, which
+    // the loop retries.
+    const expired = (err: unknown): TransportError | undefined => {
+      if (req.signal?.aborted) return new TransportError("request aborted", { kind: "aborted", cause: err });
+      if (timeout.signal.aborted) {
+        return new TransportError(`response not complete within ${this.requestTimeoutMs}ms`, { kind: "timeout", cause: err });
       }
-    } else {
-      try {
-        json = (await res.json()) as typeof json;
-      } catch (err) {
-        throw new TransportError("server returned a 2xx that was not JSON", {
-          kind: "protocol",
-          cause: err,
-        });
+      if (idle.signal.aborted) {
+        return new TransportError(`stream sent nothing for ${this.streamIdleTimeoutMs}ms`, { kind: "timeout", cause: err });
       }
+      return undefined;
+    };
+    try {
+      if (req.onDelta && streamed) {
+        touch();
+        try {
+          json = await readStream(res, req, req.onDelta, this.openRouter, touch);
+        } catch (err) {
+          if (TransportError.is(err) && err.kind !== "aborted") throw err;
+          const ours = expired(err);
+          if (ours) throw ours;
+          if (TransportError.is(err)) throw err;
+          if (isAbort(err)) throw new TransportError("request aborted", { kind: "aborted", cause: err });
+          throw new TransportError(`stream from ${url} failed: ${describe(err)}`, { kind: "network", cause: err });
+        }
+      } else {
+        try {
+          json = (await res.json()) as typeof json;
+        } catch (err) {
+          throw expired(err) ?? new TransportError("server returned a 2xx that was not JSON", {
+            kind: "protocol",
+            cause: err,
+          });
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(idleTimer);
     }
     if (!Array.isArray(json.choices) || json.choices.length === 0) {
       // Reaching into `undefined` here used to produce an empty completion,
@@ -605,6 +660,8 @@ async function readStream(
   req: CompletionRequest,
   onDelta: (d: StreamDelta) => void,
   openRouter: boolean,
+  /** Called whenever bytes arrive; resets the idle watchdog. */
+  onRead: () => void = () => {},
 ): Promise<{ choices?: ChatChoice[]; cost?: number; cost_details?: Record<string, number>; usage?: Record<string, unknown> & { prompt_tokens_details?: { cached_tokens?: number } } }> {
   if (!res.body) throw new TransportError("server sent no body to stream", { kind: "protocol" });
   const raw = openRouter && req.raw === true;
@@ -692,9 +749,9 @@ async function readStream(
 
   let finished = false;
   if (openRouter) {
-    finished = await readOpenRouterEvents(reader, req.signal, handleEvent);
+    finished = await readOpenRouterEvents(reader, req.signal, handleEvent, onRead);
   } else {
-    await readLegacyEvents(reader, req.signal, handleEvent);
+    await readLegacyEvents(reader, req.signal, handleEvent, onRead);
   }
   if (stopped) {
     if (!openRouter) await reader.cancel().catch(() => undefined);
@@ -739,6 +796,7 @@ async function readStream(
 async function readLegacyEvents(
   reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal | undefined,
   handleEvent: (payload: string) => boolean,
+  onRead: () => void,
 ): Promise<void> {
   const decoder = new TextDecoder();
   let buffer = "";
@@ -751,6 +809,7 @@ async function readLegacyEvents(
     }
     const { done, value } = await reader.read();
     if (done) break;
+    onRead();
     buffer += decoder.decode(value, { stream: true });
     let nl = buffer.indexOf("\n");
     while (nl !== -1) {
@@ -770,6 +829,7 @@ async function readLegacyEvents(
 async function readOpenRouterEvents(
   reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal | undefined,
   handleEvent: (payload: string) => boolean,
+  onRead: () => void,
 ): Promise<boolean> {
   const decoder = new TextDecoder();
   // SSE dispatches an event at its blank line. Consecutive data fields form
@@ -807,6 +867,7 @@ async function readOpenRouterEvents(
         finished = consume(decoder.decode()) || acceptLine(partialLine) || acceptLine("");
         break;
       }
+      onRead();
       finished = consume(decoder.decode(value, { stream: true }));
     }
     return finished;

@@ -12,8 +12,10 @@
  * a function that works. The regression test is the ordering, not the swap.
  */
 
-import { describe, expect, it } from "vitest";
-import { relaxNodeHttpTimeouts } from "../src/transport.js";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { afterEach, describe, expect, it } from "vitest";
+import { HttpTransport, TransportError, relaxNodeHttpTimeouts } from "../src/transport.js";
 
 const KEY = Symbol.for("undici.globalDispatcher.1");
 const holder = globalThis as unknown as Record<symbol, unknown>;
@@ -121,4 +123,105 @@ describe("relaxNodeHttpTimeouts", () => {
       holder[KEY] = saved;
     }
   });
+});
+
+/**
+ * With Node's body timeout off, the transport's own deadline is the only thing
+ * left to end a body that stops arriving. It used to be cleared as soon as the
+ * headers came in, so a server that answered and then went quiet left the
+ * request pending forever: no error, so no retry, and a session that neither
+ * progressed nor failed. These run against a real socket because that is where
+ * the body and its abort actually live.
+ */
+describe("a response body that stops arriving", () => {
+  let server: Server | undefined;
+  afterEach(async () => {
+    server?.closeAllConnections();
+    await new Promise((resolve) => server?.close(resolve) ?? resolve(undefined));
+    server = undefined;
+  });
+
+  async function serve(handler: (req: IncomingMessage, res: ServerResponse) => void): Promise<string> {
+    server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => handler(req, res));
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    return `http://127.0.0.1:${(server!.address() as AddressInfo).port}`;
+  }
+
+  const sse = (res: ServerResponse) => res.writeHead(200, { "content-type": "text/event-stream" });
+  const thinking = 'data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}\n\n';
+  const req = { messages: [{ role: "user" as const, content: "x" }], tools: [] };
+
+  it("times out a stream that goes quiet after one reasoning chunk", async () => {
+    const endpoint = await serve((_req, res) => {
+      sse(res);
+      res.write(thinking);
+    });
+    const t = new HttpTransport({ endpoint, model: "m", requestTimeoutMs: 800 });
+    const seen: unknown[] = [];
+    const err = await t.complete({ ...req, onDelta: (d) => seen.push(d) }).catch((e: unknown) => e);
+    expect(TransportError.is(err)).toBe(true);
+    expect((err as TransportError).kind).toBe("timeout");
+    expect((err as TransportError).retryable).toBe(true);
+    expect(seen).toEqual([{ reasoning: "thinking" }]);
+  }, 3_000);
+
+  it("times out a JSON body that stops halfway", async () => {
+    const endpoint = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"choices":[{"message":{"content":"half');
+    });
+    const t = new HttpTransport({ endpoint, model: "m", requestTimeoutMs: 800 });
+    const err = await t.complete(req).catch((e: unknown) => e);
+    expect((err as TransportError).kind).toBe("timeout");
+    expect((err as TransportError).retryable).toBe(true);
+  }, 3_000);
+
+  it("resets the stream idle watchdog on every chunk, reasoning included", async () => {
+    // Five chunks 100 ms apart outlast a 300 ms watchdog only if each one
+    // resets it; then the silence trips it, long before the deadline would.
+    const endpoint = await serve((_req, res) => {
+      sse(res);
+      let sent = 0;
+      const tick = setInterval(() => {
+        res.write(thinking);
+        if (++sent === 5) clearInterval(tick);
+      }, 100);
+      res.on("close", () => clearInterval(tick));
+    });
+    const t = new HttpTransport({ endpoint, model: "m", requestTimeoutMs: 60_000, streamIdleTimeoutMs: 300 });
+    const seen: unknown[] = [];
+    const started = Date.now();
+    const err = await t.complete({ ...req, onDelta: (d) => seen.push(d) }).catch((e: unknown) => e);
+    expect((err as TransportError).kind).toBe("timeout");
+    expect((err as TransportError).message).toContain("sent nothing for 300ms");
+    expect(seen).toHaveLength(5);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  }, 3_000);
+
+  it("leaves a slow non-streaming body to the deadline alone", async () => {
+    // The tool path does not stream, and its body comes only once the whole
+    // completion is done. Silence there is normal, so no watchdog applies.
+    const endpoint = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"choices":[{"message":');
+      setTimeout(() => res.end('{"content":"done"}}]}'), 400);
+    });
+    const t = new HttpTransport({ endpoint, model: "m", requestTimeoutMs: 60_000, streamIdleTimeoutMs: 100 });
+    await expect(t.complete(req)).resolves.toMatchObject({ content: "done" });
+  }, 3_000);
+
+  it("still reports the caller's abort mid-body as aborted, not a timeout", async () => {
+    const endpoint = await serve((_req, res) => {
+      sse(res);
+      res.write(thinking);
+    });
+    const t = new HttpTransport({ endpoint, model: "m", requestTimeoutMs: 60_000, streamIdleTimeoutMs: 60_000 });
+    const ac = new AbortController();
+    const err = await t.complete({ ...req, signal: ac.signal, onDelta: () => ac.abort() }).catch((e: unknown) => e);
+    expect((err as TransportError).kind).toBe("aborted");
+    expect((err as TransportError).retryable).toBe(false);
+  }, 3_000);
 });
