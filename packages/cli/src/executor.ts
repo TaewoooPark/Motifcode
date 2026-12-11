@@ -115,6 +115,36 @@ export function encodeKeystrokes(input: string): string {
     .join("");
 }
 
+/**
+ * Split keystrokes around each `C-c` that starts a line, by the same token
+ * rule as `encodeKeystrokes`.
+ *
+ * The shell reads a pipe, not a terminal, so there is no line discipline to
+ * turn a 0x03 byte into SIGINT. Written as a byte, `C-c` interrupted nothing:
+ * the running command carried on, and the byte was read later as the first
+ * character of the next command line (`zsh: command not found: ^Cecho`). The
+ * caller sends a signal between the pieces instead, the way a terminal would.
+ *
+ * Only at the start of a line, with nothing but blanks before it since the
+ * last newline: `echo "press C-c to quit"` is a sentence, and splitting it
+ * around a signal would leave the shell waiting for a closing quote. Such a
+ * token stays in its piece and is encoded as it always was.
+ */
+export function splitInterrupts(input: string): string[] {
+  const pieces = [""];
+  let lineStart = true;
+  for (const token of input.split(/(\s+)/)) {
+    if (token === "C-c" && lineStart) {
+      pieces.push("");
+      continue;
+    }
+    pieces[pieces.length - 1] += token;
+    if (token.includes("\n")) lineStart = true;
+    else if (token.trim() !== "") lineStart = false;
+  }
+  return pieces;
+}
+
 export interface TerminalSend {
   output: string;
   alive: boolean;
@@ -150,9 +180,35 @@ export function readinessMarker(pid: number, generation: number): string {
  */
 export function readinessProbe(marker: string): string {
   const split = marker.length >> 1;
-  // With piped stdin, Bash can still enable job control (notably on macOS).
-  // Keep its jobs in the detached shell's process group so one signal stops them.
-  return `set +m 2>/dev/null || true\necho "${marker.slice(0, split)}""${marker.slice(split)}"\n`;
+  return [
+    // With piped stdin, Bash can still enable job control (notably on macOS).
+    // Keep its jobs in the detached shell's process group so one signal stops them.
+    "set +m 2>/dev/null || true",
+    // The prompt is not part of a command's output, and it names the user and
+    // the host. Startup files set it again after the spawn environment's
+    // empty PS1 (macOS /etc/zshrc does, as do most ~/.bashrc), and prompt
+    // frameworks set it once more before every prompt, so it is cleared here,
+    // after they have run, and again at each prompt from the end of the hook
+    // list. zsh also marks a line without a final newline with `%` and a run
+    // of spaces (PROMPT_SP). The user's hooks stay in place: direnv, for one,
+    // lives in them.
+    //
+    // zsh's TRAPINT keeps a `C-c` sent while the shell is idle from doing
+    // what an interrupted read does in zsh, which is to throw away the next
+    // line it reads; that line would be the model's next command. While a
+    // command runs it passes the interrupt on, so `sleep 30; echo next` stops
+    // whole, as at a terminal. eval keeps zsh syntax away from a shell that
+    // cannot parse it.
+    `[ -n "$ZSH_VERSION" ] && eval 'unsetopt PROMPT_SP; __motif_idle=1; ` +
+      `__motif_prompt() { PS1=; __motif_idle=1; }; __motif_preexec() { __motif_idle=; }; ` +
+      `precmd_functions+=(__motif_prompt); preexec_functions+=(__motif_preexec); ` +
+      `TRAPINT() { [[ -n $__motif_idle ]] && return 0; return $(( 128 + $1 )); }'`,
+    // A newline, not `;`, so a PROMPT_COMMAND that ends in `;` or `&` still parses.
+    `[ -n "$BASH_VERSION" ] && PROMPT_COMMAND=\${PROMPT_COMMAND:+"$PROMPT_COMMAND"$'\\n'}PS1=`,
+    "PS1=",
+    `echo "${marker.slice(0, split)}""${marker.slice(split)}"`,
+    "",
+  ].join("\n");
 }
 
 export class PersistentShell {
@@ -250,7 +306,12 @@ export class PersistentShell {
     return this.proc !== null && !this.exited;
   }
 
-  /** Send keystrokes verbatim, wait, and return everything that arrived since. */
+  /**
+   * Send keystrokes, wait, and return everything that arrived since.
+   *
+   * Text goes to the shell verbatim. A standalone `C-c` is delivered as SIGINT
+   * rather than written, because no terminal sits on the pipe to do that.
+   */
   async send(
     keystrokes: string,
     durationS: number,
@@ -272,7 +333,30 @@ export class PersistentShell {
     try {
       await Promise.race([this.ready, cancelled]);
       if (!signal?.aborted && this.proc === proc && !this.exited) {
-        if (keystrokes !== "") proc.stdin?.write(encodeKeystrokes(keystrokes));
+        const pieces = keystrokes === "" ? [] : splitInterrupts(keystrokes);
+        for (const [i, piece] of pieces.entries()) {
+          // A terminal delivers C-c to its foreground process group. With
+          // job control off, that is the group the detached spawn made: the
+          // shell and everything it started in the foreground. A background
+          // job is in it too, but a shell without job control starts those
+          // with SIGINT ignored, so they keep running as they would at a
+          // terminal. The shell gets the signal as well, which is what lets
+          // `sleep 30; echo next` stop as a whole instead of running on.
+          if (i > 0 && proc.pid !== undefined) {
+            try {
+              process.kill(-proc.pid, "SIGINT");
+            } catch {
+              /* the group is gone; the exit handler reports it */
+            }
+            // Text sent in the same call is meant for whatever reads after
+            // the interrupt. Written at once, it can reach bash while the
+            // signal is still discarding the line being read, which then
+            // eats the front of it.
+            if (piece !== "") await new Promise((r) => setTimeout(r, 100));
+            if (signal?.aborted || this.proc !== proc || this.exited) break;
+          }
+          if (piece !== "") proc.stdin?.write(encodeKeystrokes(piece));
+        }
         const wait = Math.min(Math.max(durationS, 0), 60) * 1000;
         const elapsed = new Promise<void>((resolve) => { timer = setTimeout(resolve, wait); });
         await Promise.race([elapsed, cancelled]);

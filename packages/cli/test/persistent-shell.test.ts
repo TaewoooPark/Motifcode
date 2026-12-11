@@ -146,3 +146,79 @@ it.skipIf(process.platform === "win32")("flushes a trailing incomplete UTF-8 seq
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+const ZSH = "/bin/zsh";
+const shells = ["/bin/bash", ...(existsSync(ZSH) ? [ZSH] : [])];
+
+describe.skipIf(process.platform === "win32")("PersistentShell prompt and interrupt", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "motif-shell-prompt-"));
+    vi.stubEnv("HOME", dir);
+    vi.stubEnv("ZDOTDIR", dir);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // macOS /etc/zshrc sets PS1 after the spawn environment's empty one, and
+  // zsh draws it to the pipe at every prompt along with its PROMPT_SP marker:
+  // `one\n%  \r \ruser@host dir % `. The rc variant is what prompt frameworks
+  // do, setting the prompt again from a precmd hook before every prompt.
+  it.skipIf(!existsSync(ZSH)).each([
+    ["system startup files only", null],
+    ["a ~/.zshrc that sets the prompt in precmd", "precmd() { PROMPT='%n@%m %# '; RPROMPT='%~' }\n"],
+  ])("keeps zsh's prompt out of the output with %s", { timeout: 15_000 }, async (_, zshrc) => {
+    if (zshrc !== null) writeFileSync(join(dir, ".zshrc"), zshrc);
+    vi.stubEnv("SHELL", ZSH);
+    const shell = new PersistentShell(dir);
+    try {
+      expect((await shell.send("echo one\n", 0.5)).output).toBe("one\n");
+      expect((await shell.send("false\n", 0.3)).output).toBe("");
+    } finally {
+      shell.close();
+    }
+  });
+
+  it("keeps bash's prompt out of the output when ~/.bashrc sets it from PROMPT_COMMAND", { timeout: 15_000 }, async () => {
+    writeFileSync(join(dir, ".bashrc"), "PS1='\\u@\\h \\$ '\nPROMPT_COMMAND='PS1=\"\\u@\\h> \"'\n");
+    vi.stubEnv("SHELL", "/bin/bash");
+    const shell = new PersistentShell(dir);
+    try {
+      expect((await shell.send("echo one\n", 0.5)).output).toBe("one\n");
+      expect((await shell.send("false\n", 0.3)).output).toBe("");
+    } finally {
+      shell.close();
+    }
+  });
+
+  // The schema promises tmux control keys. Over a pipe the 0x03 byte
+  // interrupted nothing: the sleep ran to the end, and zsh then read the byte
+  // as the start of the next command, `command not found: ^Cecho`.
+  it.each(shells)("interrupts a running command on C-c and keeps %s usable", { timeout: 20_000 }, async (path) => {
+    vi.stubEnv("SHELL", path);
+    const shell = new PersistentShell(dir);
+    try {
+      await shell.send("sleep 30; echo slept\n", 0.5);
+      await shell.send("C-c", 0.5);
+      const next = await shell.send("echo after-interrupt\n", 0.5);
+      expect(next.output).toBe("after-interrupt\n");
+      expect(next.alive).toBe(true);
+
+      // With nothing running, C-c must not cost the next command, and text in
+      // the same call after it still runs.
+      await shell.send("C-c", 0.3);
+      expect((await shell.send("echo idle-ok\n", 0.5)).output).toBe("idle-ok\n");
+      await shell.send("sleep 30\n", 0.3);
+      expect((await shell.send("C-c echo same-call\n", 0.5)).output).toContain("same-call\n");
+
+      // Mid-line, C-c is not an interrupt: the command still runs whole.
+      expect((await shell.send('echo "press C-c to quit"\n', 0.5)).output).toMatch(/^press .* to quit\n$/);
+    } finally {
+      shell.close();
+    }
+  });
+});
