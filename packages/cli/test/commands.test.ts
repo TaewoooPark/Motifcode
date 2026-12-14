@@ -106,6 +106,18 @@ describe("commands", () => {
     expect(out.lines[0]).toBe("show or set the turn ceiling per task");
   });
 
+  it("shows and enforces the 0.1-1 range of /compact-at", async () => {
+    const { ctx, settings } = fakeContext();
+    expect((await runSlash("/help compact-at", ctx)).title).toBe("/compact-at [0.1-1]");
+
+    await runSlash("/compact-at 0.1", ctx);
+    expect(settings.compactAt).toBe(0.1);
+    await runSlash("/compact-at 1", ctx);
+    expect(settings.compactAt).toBe(1);
+    expect((await runSlash("/compact-at 0.09", ctx)).error).toBe(true);
+    expect(settings.compactAt).toBe(1);
+  });
+
   it("resolves an alias and leaves the session open", async () => {
     const { ctx, calls } = fakeContext();
     const out = await runSlash("/help exit", ctx);
