@@ -214,6 +214,59 @@ describe("cli process end to end", () => {
     for (const m of childFirst!.messages) expect(String(m.content)).not.toContain(parentTask);
   }, 30_000);
 
+  it("delegates with task in print mode and prints only the parent's reply", async () => {
+    const delegated = "PRINT-DELEGATED-MARKER";
+    server = new MockServer((turn, body) => {
+      if (body.messages.some((m) => m.content === delegated)) {
+        const already = body.messages.some((m) => m.role === "assistant");
+        return toolCall("done", already ? { summary: "CHILD-RESULT", confirm: true } : { summary: "CHILD-RESULT" });
+      }
+      return turn === 1 ? toolCall("task", { agent: "explorer", prompt: delegated }) : "</think>parent saw the child";
+    });
+    await server.start();
+    const journalPath = join(dir, "print-task.jsonl");
+
+    const r = await runCli(["-p", "delegate once", "--journal", journalPath, "--endpoint", server.endpoint], dir);
+
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("parent saw the child\n");
+    const childFirst = server.bodies.find((b) => b.messages.length === 2 && b.messages[1]!.content === delegated);
+    expect(childFirst, "the child's first request should carry the delegated prompt").toBeDefined();
+    const parentLast = JSON.stringify(server.bodies.at(-1)!.messages);
+    expect(parentLast).toContain("CHILD-RESULT");
+    expect(parentLast).not.toContain("subagents are not available");
+    const records = parseJournal(readFileSync(journalPath, "utf8")).records;
+    expect(records).toContainEqual(expect.objectContaining({ scopeKind: "subagent", agentName: "explorer", record: expect.objectContaining({ t: "scope_start", task: delegated }) }));
+  }, 30_000);
+
+  it("answers an unknown agent in print mode without a child request", async () => {
+    server = new MockServer((turn) => (turn === 1 ? toolCall("task", { agent: "nobody", prompt: "anything" }) : "</think>no such agent"));
+    await server.start();
+
+    const r = await runCli(["-p", "delegate to nobody", "--endpoint", server.endpoint], dir);
+
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("no such agent\n");
+    expect(server.bodies).toHaveLength(2);
+    expect(JSON.stringify(server.bodies[1]!.messages)).toContain("no such subagent: nobody");
+  }, 30_000);
+
+  it("returns a failed child's ending to the parent in print mode", async () => {
+    const delegated = "PRINT-FAILING-CHILD";
+    server = new MockServer((turn, body) => {
+      // A child that never acts ends on the no-action limit.
+      if (body.messages.some((m) => m.content === delegated)) return "</think>still looking";
+      return turn === 1 ? toolCall("task", { agent: "explorer", prompt: delegated }) : "</think>the child gave up";
+    });
+    await server.start();
+
+    const r = await runCli(["-p", "delegate a failing task", "--endpoint", server.endpoint], dir);
+
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("the child gave up\n");
+    expect(JSON.stringify(server.bodies.at(-1)!.messages)).toContain("subagent did not finish (no_action_limit)");
+  }, 30_000);
+
   it("writes the task into the journal as well as onto the wire", async () => {
     server = new MockServer((turn) =>
       turn === 1 ? toolCall("done", { summary: "s" }) : toolCall("done", { summary: "s", confirm: true }),

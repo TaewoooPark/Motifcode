@@ -78,7 +78,7 @@ import { loadSettings, saveUserSetting, saveUserSettings } from "./settings.js";
 import { commandOnPath, ranFromNpx } from "./install.js";
 import { loginLines, normaliseKeyInput, readSecret, verifyApiKey } from "./login.js";
 import { doctor, formatChecks, worstState } from "./doctor.js";
-import { ToolExecutor } from "./executor.js";
+import { ToolExecutor, type SubagentOutcome } from "./executor.js";
 import { askForApproval } from "./approval.js";
 import { policyForAgent } from "./policy.js";
 import { buildAgentPrompt, buildSystemPrompt } from "./prompt.js";
@@ -1177,93 +1177,15 @@ async function main(): Promise<number> {
     ? (call: ToolInvocation) => askForApproval(call, approvalChannel)
     : undefined;
 
-  if (printOnly) {
-    // The conversational contract without the conversation: a reply ends
-    // the task and is written to stdout, nothing else is. For pipes.
-    const transport = new HttpTransport({ endpoint, model, ...(sessionKey !== undefined ? { apiKey: sessionKey } : {}) });
-    const executor = new ToolExecutor({
-      cwd,
-      hooks,
-      skills,
-      policy: policyForAgent({ root: cwd, tools: activeToolNames, readOnly: false }),
-      timeoutMs: bashTimeout * 1000,
-      callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: "root", signal, observe }),
-      ...(approval ? { confirm: approval } : {}),
-    });
-    try {
-      const result = await runLoop({
-        transport,
-        tools: activeTools,
-        system: printSystemFor,
-        userTask: task,
-        context: mcpConnected ? await mcp.prepare(discoveryTask, abort.signal) : undefined,
-        replyRecovery: (content) => mcp.replyRecovery(content),
-        signal: abort.signal,
-        executor,
-        emit: (e) => {
-          if (e.type !== "stream") rootSink(e);
-          if (e.type === "notice" && e.level === "error") process.stderr.write(`${e.text}\n`);
-        },
-        onCheckpoint: (state) => { if (!abort.signal.aborted) rootCheckpoint(state); },
-        scopeId: rootScope.scopeId,
-        repo: { cwd },
-        channel,
-        channelPolicy,
-        maxTurns,
-        ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
-        ...(seed !== undefined ? { seed } : {}),
-        ...(resumeFrom?.checkpoint ? { resume: resumeFrom.checkpoint } : {}),
-        replyEnds: true,
-        confirmDone: false,
-      });
-      recordEnd(result);
-      if (result.summary) process.stdout.write(result.summary.replace(/\s+$/, "") + "\n");
-      if (result.reason !== "done") process.stderr.write(`ended: ${result.reason}\n`);
-      return result.reason === "done" ? 0 : 1;
-    } finally {
-      executor.close();
-    }
-  }
-
   const transport = new HttpTransport({ endpoint, model, ...(sessionKey !== undefined ? { apiKey: sessionKey } : {}) });
-  const screen = new Screen({ showThinking, verbose: args.flags["verbose"] === true || stored.values.verbose === true, cwd });
 
-  if (args.flags["no-hero"] !== true) {
-    screen.splash({ model, endpoint, channel, maxTokens: 262_144 });
-  }
-  // Attach the key handler before the loop starts, so the shortcut the status
-  // line offers exists for the whole session.
-  screen.attachInput(process.stdin, undefined, stop);
-  const oneShotApproval = approval && (async (call: ToolInvocation) => {
-    if (!approvalChannel.interactive || !screen.interactiveInput) return approval(call);
-    // Give readline exclusive input in canonical mode while the prompt is up.
-    screen.suspendInput();
-    try {
-      return await approval(call);
-    } finally {
-      if (!abort.signal.aborted && process.stdin.readable) screen.attachInput(process.stdin, undefined, stop);
-    }
-  });
-
-  const emit = (e: LoopEvent) => {
-    if (e.type !== "stream") rootSink(e);
-    screen.apply(e);
-  };
-
-  const scheduler = new AgentScheduler(concurrencyFor(endpoint), (entry) =>
-    emit({ type: "queue", agent: entry.agent, state: entry.state }),
-  );
-
-  const executor = new ToolExecutor({
-    cwd,
-    hooks,
-    skills,
-    policy: policyForAgent({ root: cwd, tools: activeToolNames, readOnly: false }),
-    timeoutMs: bashTimeout * 1000,
-    callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: "root", signal, observe }),
-    ...(oneShotApproval ? { confirm: oneShotApproval } : {}),
-    onHook: (event, label, ok) => emit({ type: "hook", event, label, ok }),
-    runAgent: async (name, prompt) => {
+  // Print and one-shot runs delegate the same way: the output format decides
+  // where the reply goes, not which tools the model can use.
+  const delegate = (emit: (e: LoopEvent) => void, confirm: typeof approval) => {
+    const scheduler = new AgentScheduler(concurrencyFor(endpoint), (entry) =>
+      emit({ type: "queue", agent: entry.agent, state: entry.state }),
+    );
+    return async (name: string, prompt: string): Promise<SubagentOutcome> => {
       const def = agents.get(name);
       if (!def) {
         // No generation at all for an unknown name: spawning a loop to
@@ -1292,7 +1214,7 @@ async function main(): Promise<number> {
           skills,
           timeoutMs: bashTimeout * 1000,
           callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: childScope.scopeId, signal, observe }),
-          ...(oneShotApproval ? { confirm: oneShotApproval } : {}),
+          ...(confirm ? { confirm } : {}),
           policy: policyForAgent({
             root: cwd,
             tools: CORE_TOOL_NAMES.slice(0, def.toolCount),
@@ -1359,7 +1281,91 @@ async function main(): Promise<number> {
           mcp.clearScope(childScope.scopeId);
         }
       }, (out) => !out.ok);
-    },
+    };
+  };
+
+  if (printOnly) {
+    // The conversational contract without the conversation: a reply ends
+    // the task and is written to stdout, nothing else is. For pipes.
+    const executor = new ToolExecutor({
+      cwd,
+      hooks,
+      skills,
+      policy: policyForAgent({ root: cwd, tools: activeToolNames, readOnly: false }),
+      timeoutMs: bashTimeout * 1000,
+      callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: "root", signal, observe }),
+      ...(approval ? { confirm: approval } : {}),
+      runAgent: delegate(rootSink, approval),
+    });
+    try {
+      const result = await runLoop({
+        transport,
+        tools: activeTools,
+        system: printSystemFor,
+        userTask: task,
+        context: mcpConnected ? await mcp.prepare(discoveryTask, abort.signal) : undefined,
+        replyRecovery: (content) => mcp.replyRecovery(content),
+        signal: abort.signal,
+        executor,
+        emit: (e) => {
+          if (e.type !== "stream") rootSink(e);
+          if (e.type === "notice" && e.level === "error") process.stderr.write(`${e.text}\n`);
+        },
+        onCheckpoint: (state) => { if (!abort.signal.aborted) rootCheckpoint(state); },
+        scopeId: rootScope.scopeId,
+        repo: { cwd },
+        channel,
+        channelPolicy,
+        maxTurns,
+        ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+        ...(seed !== undefined ? { seed } : {}),
+        ...(resumeFrom?.checkpoint ? { resume: resumeFrom.checkpoint } : {}),
+        replyEnds: true,
+        confirmDone: false,
+      });
+      recordEnd(result);
+      if (result.summary) process.stdout.write(result.summary.replace(/\s+$/, "") + "\n");
+      if (result.reason !== "done") process.stderr.write(`ended: ${result.reason}\n`);
+      return result.reason === "done" ? 0 : 1;
+    } finally {
+      executor.close();
+    }
+  }
+
+  const screen = new Screen({ showThinking, verbose: args.flags["verbose"] === true || stored.values.verbose === true, cwd });
+
+  if (args.flags["no-hero"] !== true) {
+    screen.splash({ model, endpoint, channel, maxTokens: 262_144 });
+  }
+  // Attach the key handler before the loop starts, so the shortcut the status
+  // line offers exists for the whole session.
+  screen.attachInput(process.stdin, undefined, stop);
+  const oneShotApproval = approval && (async (call: ToolInvocation) => {
+    if (!approvalChannel.interactive || !screen.interactiveInput) return approval(call);
+    // Give readline exclusive input in canonical mode while the prompt is up.
+    screen.suspendInput();
+    try {
+      return await approval(call);
+    } finally {
+      if (!abort.signal.aborted && process.stdin.readable) screen.attachInput(process.stdin, undefined, stop);
+    }
+  });
+
+  const emit = (e: LoopEvent) => {
+    if (e.type !== "stream") rootSink(e);
+    screen.apply(e);
+  };
+
+  const executor = new ToolExecutor({
+    cwd,
+    hooks,
+    skills,
+    policy: policyForAgent({ root: cwd, tools: activeToolNames, readOnly: false }),
+    timeoutMs: bashTimeout * 1000,
+    callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: "root", signal, observe }),
+    ...(oneShotApproval ? { confirm: oneShotApproval } : {}),
+    onHook: (event, label, ok) => emit({ type: "hook", event, label, ok }),
+    runAgent: delegate(emit, oneShotApproval),
   });
 
   // A signal leaves the root journal as the process exit it replaced did: no
