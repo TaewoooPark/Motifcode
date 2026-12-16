@@ -1211,6 +1211,7 @@ async function main(): Promise<number> {
         // The child's policy comes from its declaration, not from its prompt.
         const childExecutor = new ToolExecutor({
           cwd,
+          hooks,
           skills,
           timeoutMs: bashTimeout * 1000,
           callMcp: (server, method, values, signal, observe) => mcp.invoke(server, method, values, { scopeId: childScope.scopeId, signal, observe }),

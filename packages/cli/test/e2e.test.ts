@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { settingsHash } from "@motifcode/hooks";
 import { loadResume, parseJournal, type JournalEnvelopeV2 } from "@motifcode/journal";
 import { systemPromptHash } from "@motifcode/protocol";
 
@@ -863,10 +864,22 @@ globalThis.Date = class extends Date {
     }, 30_000);
   });
 
-  it.each([
-    { agent: "tester", auto: false, tool: "write" },
-    { agent: "explorer", auto: true, tool: "bash" },
-  ])("keeps the $agent child's write restricted", async ({ agent, auto, tool }) => {
+  const childRestrictions = [
+    { agent: "tester", tool: "write", restriction: "approval" },
+    { agent: "explorer", tool: "bash", restriction: "read-only" },
+    { agent: "tester", tool: "write", restriction: "hook" },
+  ].flatMap((test) => [false, true].map((print) => ({ ...test, print })));
+
+  it.each(childRestrictions)("enforces $restriction for the $agent child (print=$print)", async (test) => {
+    const { agent, tool, restriction, print } = test;
+    const flags = print ? ["--print"] : [];
+    if (restriction !== "approval") flags.push("--permissions", "auto");
+    if (restriction === "hook") {
+      const settings = JSON.stringify({ hooks: { PreToolUse: [{ matcher: "write", command: "exit 1", blocking: true }] } });
+      mkdirSync(join(dir, ".motif"), { recursive: true });
+      writeFileSync(join(dir, ".motif", "settings.json"), settings);
+      flags.push("--trust-project-hooks", settingsHash(settings));
+    }
     const delegated = "Attempt the delegated marker";
     server = new MockServer((_turn, body) => {
       const attempts = body.messages.filter((m) => m.role === "assistant").length;
@@ -879,20 +892,28 @@ globalThis.Date = class extends Date {
         return toolCall("done", { summary: "Child finished.", ...(attempts > 1 ? { confirm: true } : {}) });
       }
       if (attempts === 0) return toolCall("task", { agent, prompt: delegated });
+      if (print) return "</think>Parent finished.";
       return toolCall("done", { summary: "Parent finished.", ...(attempts > 1 ? { confirm: true } : {}) });
     });
     await server.start();
     const result = await runCli([
       "Delegate the write", "--endpoint", server.endpoint, "--no-hero",
-      ...(auto ? ["--permissions", "auto"] : []),
+      ...flags,
     ], dir);
     expect(result.code, result.stderr).toBe(0);
     const childResult = server.bodies
       .filter((body) => body.messages.some((m) => m.content === delegated))
       .flatMap((body) => body.messages)
       .find((m) => m.role === "tool");
-    expect(childResult?.content).toMatch(auto ? /permission|not permitted|read-only|sandbox/i : /declined this tool call/);
-    if (!auto) expect(result.stderr).toContain("refused write");
+    if (restriction === "approval") {
+      expect(childResult?.content).toContain("declined this tool call");
+      expect(result.stderr).toContain("refused write");
+    } else if (restriction === "hook") {
+      expect(childResult?.content).toContain("blocked by a PreToolUse hook");
+    } else {
+      expect(childResult?.content).toMatch(/permission|not permitted|read-only|sandbox/i);
+    }
+    if (print) expect(result.stdout).toBe("Parent finished.\n");
     expect(existsSync(join(dir, "delegated-marker.txt"))).toBe(false);
   }, 30_000);
 
