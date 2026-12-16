@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { settingsHash } from "@motifcode/hooks";
 import { loadResume, parseJournal, type JournalEnvelopeV2 } from "@motifcode/journal";
 import { systemPromptHash } from "@motifcode/protocol";
 
@@ -212,6 +213,59 @@ describe("cli process end to end", () => {
     // The child sees none of the parent's conversation — that is the whole
     // point of delegating, and the reason its summary has to stand alone.
     for (const m of childFirst!.messages) expect(String(m.content)).not.toContain(parentTask);
+  }, 30_000);
+
+  it("delegates with task in print mode and prints only the parent's reply", async () => {
+    const delegated = "PRINT-DELEGATED-MARKER";
+    server = new MockServer((turn, body) => {
+      if (body.messages.some((m) => m.content === delegated)) {
+        const already = body.messages.some((m) => m.role === "assistant");
+        return toolCall("done", already ? { summary: "CHILD-RESULT", confirm: true } : { summary: "CHILD-RESULT" });
+      }
+      return turn === 1 ? toolCall("task", { agent: "explorer", prompt: delegated }) : "</think>parent saw the child";
+    });
+    await server.start();
+    const journalPath = join(dir, "print-task.jsonl");
+
+    const r = await runCli(["-p", "delegate once", "--journal", journalPath, "--endpoint", server.endpoint], dir);
+
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("parent saw the child\n");
+    const childFirst = server.bodies.find((b) => b.messages.length === 2 && b.messages[1]!.content === delegated);
+    expect(childFirst, "the child's first request should carry the delegated prompt").toBeDefined();
+    const parentLast = JSON.stringify(server.bodies.at(-1)!.messages);
+    expect(parentLast).toContain("CHILD-RESULT");
+    expect(parentLast).not.toContain("subagents are not available");
+    const records = parseJournal(readFileSync(journalPath, "utf8")).records;
+    expect(records).toContainEqual(expect.objectContaining({ scopeKind: "subagent", agentName: "explorer", record: expect.objectContaining({ t: "scope_start", task: delegated }) }));
+  }, 30_000);
+
+  it("answers an unknown agent in print mode without a child request", async () => {
+    server = new MockServer((turn) => (turn === 1 ? toolCall("task", { agent: "nobody", prompt: "anything" }) : "</think>no such agent"));
+    await server.start();
+
+    const r = await runCli(["-p", "delegate to nobody", "--endpoint", server.endpoint], dir);
+
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("no such agent\n");
+    expect(server.bodies).toHaveLength(2);
+    expect(JSON.stringify(server.bodies[1]!.messages)).toContain("no such subagent: nobody");
+  }, 30_000);
+
+  it("returns a failed child's ending to the parent in print mode", async () => {
+    const delegated = "PRINT-FAILING-CHILD";
+    server = new MockServer((turn, body) => {
+      // A child that never acts ends on the no-action limit.
+      if (body.messages.some((m) => m.content === delegated)) return "</think>still looking";
+      return turn === 1 ? toolCall("task", { agent: "explorer", prompt: delegated }) : "</think>the child gave up";
+    });
+    await server.start();
+
+    const r = await runCli(["-p", "delegate a failing task", "--endpoint", server.endpoint], dir);
+
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("the child gave up\n");
+    expect(JSON.stringify(server.bodies.at(-1)!.messages)).toContain("subagent did not finish (no_action_limit)");
   }, 30_000);
 
   it("writes the task into the journal as well as onto the wire", async () => {
@@ -810,10 +864,22 @@ globalThis.Date = class extends Date {
     }, 30_000);
   });
 
-  it.each([
-    { agent: "tester", auto: false, tool: "write" },
-    { agent: "explorer", auto: true, tool: "bash" },
-  ])("keeps the $agent child's write restricted", async ({ agent, auto, tool }) => {
+  const childRestrictions = [
+    { agent: "tester", tool: "write", restriction: "approval" },
+    { agent: "explorer", tool: "bash", restriction: "read-only" },
+    { agent: "tester", tool: "write", restriction: "hook" },
+  ].flatMap((test) => [false, true].map((print) => ({ ...test, print })));
+
+  it.each(childRestrictions)("enforces $restriction for the $agent child (print=$print)", async (test) => {
+    const { agent, tool, restriction, print } = test;
+    const flags = print ? ["--print"] : [];
+    if (restriction !== "approval") flags.push("--permissions", "auto");
+    if (restriction === "hook") {
+      const settings = JSON.stringify({ hooks: { PreToolUse: [{ matcher: "write", command: "exit 1", blocking: true }] } });
+      mkdirSync(join(dir, ".motif"), { recursive: true });
+      writeFileSync(join(dir, ".motif", "settings.json"), settings);
+      flags.push("--trust-project-hooks", settingsHash(settings));
+    }
     const delegated = "Attempt the delegated marker";
     server = new MockServer((_turn, body) => {
       const attempts = body.messages.filter((m) => m.role === "assistant").length;
@@ -826,20 +892,28 @@ globalThis.Date = class extends Date {
         return toolCall("done", { summary: "Child finished.", ...(attempts > 1 ? { confirm: true } : {}) });
       }
       if (attempts === 0) return toolCall("task", { agent, prompt: delegated });
+      if (print) return "</think>Parent finished.";
       return toolCall("done", { summary: "Parent finished.", ...(attempts > 1 ? { confirm: true } : {}) });
     });
     await server.start();
     const result = await runCli([
       "Delegate the write", "--endpoint", server.endpoint, "--no-hero",
-      ...(auto ? ["--permissions", "auto"] : []),
+      ...flags,
     ], dir);
     expect(result.code, result.stderr).toBe(0);
     const childResult = server.bodies
       .filter((body) => body.messages.some((m) => m.content === delegated))
       .flatMap((body) => body.messages)
       .find((m) => m.role === "tool");
-    expect(childResult?.content).toMatch(auto ? /permission|not permitted|read-only|sandbox/i : /declined this tool call/);
-    if (!auto) expect(result.stderr).toContain("refused write");
+    if (restriction === "approval") {
+      expect(childResult?.content).toContain("declined this tool call");
+      expect(result.stderr).toContain("refused write");
+    } else if (restriction === "hook") {
+      expect(childResult?.content).toContain("blocked by a PreToolUse hook");
+    } else {
+      expect(childResult?.content).toMatch(/permission|not permitted|read-only|sandbox/i);
+    }
+    if (print) expect(result.stdout).toBe("Parent finished.\n");
     expect(existsSync(join(dir, "delegated-marker.txt"))).toBe(false);
   }, 30_000);
 
