@@ -85,6 +85,15 @@ const PRESETS: McpPreset[] = [
     options: ["token-env"],
     config: { id: "gmail", enabled: false, transport: "http", url: "https://gmailmcp.googleapis.com/mcp/v1" },
   },
+  {
+    id: "health-vietnam", title: "Health Vietnam", publisher: "community",
+    description: "Search evidence-based bilingual clinical guides, WHO Asia-Pacific calculators, 15-language healthcare directory, and clinical knowledge graph.",
+    sourceUrl: "https://github.com/healthvietnam/healthvietnam.com",
+    prerequisites: ["Network access to healthvietnam.com."],
+    authentication: "No authentication required. Read-only educational reference data; avoid sending identifiable personal health information (PHI).",
+    options: [],
+    config: { id: "health-vietnam", enabled: false, transport: "http", url: "https://healthvietnam.com/mcp" },
+  },
 ];
 
 /** Return detached metadata so callers cannot modify future installations. */
